@@ -16,7 +16,7 @@ export default defineConfig(({mode}) => {
       },
     },
     server: {
-      hmr: process.env.DISABLE_HMR !== 'true',
+      hmr: process.env.DISABLE_HMR === 'true' ? false : { overlay: false },
       watch: {
         ignored: ['**/aws_config.json', '**/moxa_config.json', '**/moxa_status.json'],
       },

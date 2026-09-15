@@ -43,11 +43,14 @@ import {
   Shield,
   Volume2,
   VolumeX,
+  Download,
+  Printer,
 } from "lucide-react";
 import { AreaChart, Area, LineChart, Line, BarChart, Bar, Cell, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, ReferenceLine } from "recharts";
 import { WeatherData, AlertLevel, PortInstruction } from "./types";
 import { format } from "date-fns";
 import { io as ioClient } from "socket.io-client";
+import { downloadManualBookFile, printManualBook } from "./utils/manualBookGenerator";
 
 // Create Yesterday's baseline climatology averages for our math
 const CLIMATOLOGY_AVG = {
@@ -2383,6 +2386,26 @@ export default function App() {
     }, 3000);
   };
 
+  const handleDownloadManualBook = () => {
+    try {
+      downloadManualBookFile(config);
+      showToastNotification("🟢 Buku Manual AWS berhasil diunduh!");
+    } catch (err) {
+      console.error("Gagal mengunduh manual book:", err);
+      showToastNotification("🔴 Gagal mengunduh manual book");
+    }
+  };
+
+  const handlePrintManualBook = () => {
+    try {
+      printManualBook(config);
+      showToastNotification("🖨️ Membuka dokumen panduan / cetak...");
+    } catch (err) {
+      console.error("Gagal membuka dokumen cetak:", err);
+      showToastNotification("🔴 Gagal membuka dokumen cetak");
+    }
+  };
+
   const [systemAlert, setSystemAlert] = useState<string | null>(null);
 
   const fetchBmkgLive = async (slugToFetch?: string | boolean, showToast = false) => {
@@ -3490,15 +3513,29 @@ export default function App() {
         </nav>
 
         {/* Station & Manual Book Indicator */}
-        <div className="mt-auto flex flex-col items-center gap-4 w-full px-2.5">
-          <button
-            onClick={() => setIsManualModalOpen(true)}
-            className="w-full py-2 px-1 rounded-xl flex flex-col items-center gap-1.5 transition-all text-[10px] font-black uppercase tracking-wider font-sans border text-white border-white/10 bg-white/5 hover:bg-white hover:text-black hover:border-white cursor-pointer shadow-[0_0_12px_rgba(255,255,255,0.05)] group"
-            title="Klik untuk membuka Manual Pengoperasian & Buku Panduan"
-          >
-            <BookOpen className="w-4 h-4 text-white group-hover:scale-110 transition-transform" />
-            <span className="text-center text-[9px] leading-tight">MANUAL BOOK</span>
-          </button>
+        <div className="mt-auto flex flex-col items-center gap-3 w-full px-2.5">
+          <div className="w-full flex flex-col gap-1.5">
+            <button
+              onClick={() => setIsManualModalOpen(true)}
+              className="w-full py-2 px-1 rounded-xl flex flex-col items-center gap-1.5 transition-all text-[10px] font-black uppercase tracking-wider font-sans border text-white border-white/10 bg-white/5 hover:bg-white hover:text-black hover:border-white cursor-pointer shadow-[0_0_12px_rgba(255,255,255,0.05)] group"
+              title="Klik untuk membuka Manual Pengoperasian & Buku Panduan"
+            >
+              <BookOpen className="w-4 h-4 text-white group-hover:scale-110 transition-transform" />
+              <span className="text-center text-[9px] leading-tight">MANUAL BOOK</span>
+            </button>
+
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                handleDownloadManualBook();
+              }}
+              className="w-full py-1.5 px-2 rounded-lg flex items-center justify-center gap-1.5 transition-all text-[9px] font-black uppercase tracking-wider font-sans border text-[#00f0ff] border-[#00f0ff]/30 bg-[#00f0ff]/10 hover:bg-[#00f0ff] hover:text-slate-950 cursor-pointer shadow-[0_0_10px_rgba(0,240,255,0.15)]"
+              title="Unduh file Buku Panduan AWS langsung ke komputer"
+            >
+              <Download className="w-3 h-3" />
+              <span>UNDUH BUKU</span>
+            </button>
+          </div>
 
           <div className="text-center w-full pt-2 border-t border-white/5">
             <div className="text-[10px] font-mono opacity-40 uppercase font-black text-slate-400">Station ID</div>
@@ -8922,13 +8959,25 @@ header("Content-Type: application/json; charset=UTF-8");
                   <p className="text-[10px] font-mono text-[#00f0ff] uppercase tracking-widest mt-0.5">AUTOMATIC WEATHER STATION (AWS)</p>
                 </div>
               </div>
-              <button
-                onClick={() => setIsManualModalOpen(false)}
-                className="p-1.5 rounded-lg border border-white/10 hover:border-red-500/40 text-slate-400 hover:text-red-400 hover:bg-red-500/10 transition-all cursor-pointer flex items-center justify-center"
-                title="Tutup Manual Book"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2.5">
+                <button
+                  onClick={handleDownloadManualBook}
+                  className="bg-gradient-to-r from-[#00f0ff] to-cyan-400 hover:from-cyan-300 hover:to-emerald-400 text-slate-950 font-black px-4 py-2 rounded-xl text-xs flex items-center gap-2 shadow-[0_0_20px_rgba(0,240,255,0.3)] transition-all cursor-pointer font-sans"
+                  title="Unduh Manual Book Lengkap (.html / siap cetak ke PDF)"
+                >
+                  <Download className="w-4 h-4" />
+                  <span className="hidden sm:inline font-extrabold uppercase tracking-wider">DOWNLOAD MANUAL BOOK</span>
+                  <span className="sm:hidden font-extrabold">DOWNLOAD</span>
+                </button>
+
+                <button
+                  onClick={() => setIsManualModalOpen(false)}
+                  className="p-1.5 rounded-lg border border-white/10 hover:border-red-500/40 text-slate-400 hover:text-red-400 hover:bg-red-500/10 transition-all cursor-pointer flex items-center justify-center"
+                  title="Tutup Manual Book"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
             {/* Modal Body */}
@@ -8996,6 +9045,31 @@ header("Content-Type: application/json; charset=UTF-8");
                   <span className="font-mono text-[9px] bg-white/5 px-1.5 py-0.5 rounded text-slate-400">06</span>
                   <span>Troubleshooting & Alarm</span>
                 </button>
+
+                {/* Download Manual Book Action Card */}
+                <div className="p-3 bg-gradient-to-br from-[#00f0ff]/15 via-blue-900/20 to-slate-950 rounded-xl border border-[#00f0ff]/30 space-y-2 mt-2">
+                  <div className="flex items-center gap-1.5 text-white font-bold text-xs">
+                    <Download className="w-3.5 h-3.5 text-[#00f0ff]" />
+                    <span className="text-[11px] uppercase tracking-wider">UNDUH MANUAL</span>
+                  </div>
+                  <p className="text-[9px] text-slate-400 leading-tight">
+                    Simpan dokumen resmi 6 bab lengkap untuk dibaca offline atau dicetak ke PDF.
+                  </p>
+                  <button
+                    onClick={handleDownloadManualBook}
+                    className="w-full bg-[#00f0ff] hover:bg-cyan-300 text-slate-950 text-[10px] font-black py-2 px-2.5 rounded-lg flex items-center justify-center gap-1.5 transition-all shadow-[0_0_12px_rgba(0,240,255,0.25)] cursor-pointer uppercase tracking-wider"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>DOWNLOAD MANUAL</span>
+                  </button>
+                  <button
+                    onClick={handlePrintManualBook}
+                    className="w-full bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border border-white/10 text-[9px] font-bold py-1.5 px-2 rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                  >
+                    <Printer className="w-3 h-3 text-emerald-400" />
+                    <span>CETAK / PRINT PDF</span>
+                  </button>
+                </div>
 
                 {/* Integration status badge */}
                 <div className="mt-auto pt-4 border-t border-white/5 flex flex-col gap-2">
@@ -10186,9 +10260,30 @@ header("Content-Type: application/json; charset=UTF-8");
             {/* Modal Footer */}
             <div className="bg-slate-950 px-6 py-4 border-t border-white/10 flex flex-col sm:flex-row justify-between items-center gap-3 shrink-0 text-slate-400 text-xs font-mono">
               <span>SISTEM DOKUMENTASI AWS RESMI (ID: AWS_DOC_PRO_V3)</span>
-              <button onClick={() => setIsManualModalOpen(false)} className="bg-[#00f0ff] hover:bg-[#00d0e0] text-black font-bold px-6 py-2 rounded-xl transition-all cursor-pointer shadow-[0_0_15px_rgba(0,240,255,0.3)] text-xs font-sans">
-                TUTUP BUKU MANUAL
-              </button>
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <button
+                  onClick={handleDownloadManualBook}
+                  className="bg-white/10 hover:bg-white/20 text-[#00f0ff] border border-[#00f0ff]/40 font-bold px-4 py-2 rounded-xl transition-all cursor-pointer flex items-center gap-2 text-xs font-sans"
+                  title="Unduh file manual book lengkap ke komputer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>UNDUH MANUAL BOOK (.HTML)</span>
+                </button>
+                <button
+                  onClick={handlePrintManualBook}
+                  className="bg-white/10 hover:bg-white/20 text-emerald-400 border border-emerald-500/40 font-bold px-4 py-2 rounded-xl transition-all cursor-pointer flex items-center gap-2 text-xs font-sans"
+                  title="Cetak atau Simpan sebagai PDF"
+                >
+                  <Printer className="w-4 h-4" />
+                  <span>CETAK / SIMPAN PDF</span>
+                </button>
+                <button
+                  onClick={() => setIsManualModalOpen(false)}
+                  className="bg-[#00f0ff] hover:bg-[#00d0e0] text-black font-bold px-5 py-2 rounded-xl transition-all cursor-pointer shadow-[0_0_15px_rgba(0,240,255,0.3)] text-xs font-sans"
+                >
+                  TUTUP BUKU MANUAL
+                </button>
+              </div>
             </div>
           </div>
         </div>
