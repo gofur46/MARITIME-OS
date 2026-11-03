@@ -310,11 +310,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['get_moxa_status'])) {
     exit();
 }
 
-// 2. GET Request: Ambil data dari tabel tbl_sensor_logs untuk ditampilkan di Dashboard
+// 2. GET Request: Ambil data dari tabel tbl_sensor_logs untuk ditampilkan di Dashboard (Mendukung rentang tanggal & data lama)
 if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['get_telemetry_logs'])) {
     try {
-        $stmt = $conn->prepare("SELECT * FROM tbl_sensor_logs ORDER BY timestamp DESC LIMIT 500");
-        $stmt->execute();
+        $where = ["1=1"];
+        $params = [];
+
+        if (!empty($_GET['start_date'])) {
+            $startDate = trim($_GET['start_date']);
+            if (strlen($startDate) === 10) $startDate .= " 00:00:00";
+            $where[] = "timestamp >= :start_date";
+            $params[':start_date'] = $startDate;
+        }
+
+        if (!empty($_GET['end_date'])) {
+            $endDate = trim($_GET['end_date']);
+            if (strlen($endDate) === 10) $endDate .= " 23:59:59";
+            $where[] = "timestamp <= :end_date";
+            $params[':end_date'] = $endDate;
+        }
+
+        if (!empty($_GET['search'])) {
+            $search = '%' . trim($_GET['search']) . '%';
+            $where[] = "(station_id ILIKE :search OR CAST(temperature AS TEXT) LIKE :search OR CAST(wind_speed AS TEXT) LIKE :search)";
+            $params[':search'] = $search;
+        }
+
+        $whereClause = implode(" AND ", $where);
+        $limit = isset($_GET['limit']) ? min((int)$_GET['limit'], 10000) : (!empty($_GET['start_date']) ? 5000 : 1000);
+        $offset = isset($_GET['offset']) ? max(0, (int)$_GET['offset']) : 0;
+
+        $stmt = $conn->prepare("SELECT * FROM tbl_sensor_logs WHERE $whereClause ORDER BY timestamp DESC LIMIT $limit OFFSET $offset");
+        $stmt->execute($params);
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
         echo json_encode($rows);
     } catch (PDOException $e) {

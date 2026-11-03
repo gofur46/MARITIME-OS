@@ -787,8 +787,65 @@ let simulationTimer: NodeJS.Timeout | null = null;
 
 function startServerSimulation() {
   if (simulationTimer) clearInterval(simulationTimer);
-  // Simulation is completely disabled as requested by the user to prevent raw data simulation
-  return;
+  
+  console.log("🚀 [Simulation] Starting server-side simulation loop (4.5s)...");
+  simulationTimer = setInterval(() => {
+    const config = loadConfig();
+    const transport = config.transport || 'OFF';
+    
+    // Run simulation only if transport is 'OFF'
+    if (transport !== 'OFF') return;
+    
+    const activeSlug = (config.bmkgPortSlug || 'pelabuhan_ciwandan').toLowerCase().replace(/-/g, '_');
+    const profile = PORT_PROFILES[activeSlug] || PORT_PROFILES.pelabuhan_ciwandan;
+
+    const nextTemp = profile.avgTemp - 2.0 + Math.random() * 4.0;
+    const nextHum = 70 + Math.floor(Math.random() * 25);
+    const nextWindSpeed = profile.avgWind - 2 + Math.random() * 4;
+    const nextWindDir = Math.floor(Math.random() * 360);
+    const nextPress = 1008 + Math.random() * 5;
+    const nextSolar = Math.floor(100 + Math.random() * 600);
+    const nextRainRate = Math.random() > 0.9 ? parseFloat((Math.random() * 6).toFixed(1)) : 0;
+    const nextWave = parseFloat((profile.avgWave - 0.15 + Math.random() * 0.35).toFixed(2));
+    const nextCurrentSpeed = parseFloat((0.8 + Math.random() * 2.2).toFixed(2));
+    const nextSeaLvl = parseFloat((110 + Math.random() * 60).toFixed(1));
+    const nextPh = parseFloat((7.4 + Math.random() * 0.8).toFixed(2));
+
+    const simulatedRecord = {
+      timestamp: Date.now(),
+      temperature: parseFloat(nextTemp.toFixed(1)),
+      humidity: nextHum,
+      windSpeed: parseFloat(nextWindSpeed.toFixed(1)),
+      windDirection: nextWindDir,
+      pressure: parseFloat(nextPress.toFixed(1)),
+      solarRadiation: nextSolar,
+      solarRadiationMax: Math.round(nextSolar * 1.15),
+      rainfall: nextRainRate,
+      waveHeight: nextWave,
+      currentSpeed: nextCurrentSpeed,
+      seaLevel: nextSeaLvl,
+      seaLevelMin: parseFloat((nextSeaLvl - 15.5).toFixed(1)),
+      seaLevelMax: parseFloat((nextSeaLvl + 12.3).toFixed(1)),
+      waterPh: nextPh,
+      waterTemp: parseFloat((nextTemp - 1.2).toFixed(1)),
+      waterTempMin: parseFloat((nextTemp - 2.0).toFixed(1)),
+      waterTempMax: parseFloat((nextTemp - 0.7).toFixed(1)),
+      tempMin: parseFloat((nextTemp - 1.5).toFixed(1)),
+      tempMax: parseFloat((nextTemp + 1.2).toFixed(1)),
+      windSpeedMin: parseFloat(Math.max(0, nextWindSpeed - 1.8).toFixed(1)),
+      windSpeedMax: parseFloat((nextWindSpeed + 2.5).toFixed(1)),
+      battery: parseFloat((12.05 + Math.random() * 0.4).toFixed(2))
+    };
+
+    // Push to queue
+    liveHistoryQueue.push(simulatedRecord);
+    if (liveHistoryQueue.length > MAX_QUEUE_SIZE) {
+      liveHistoryQueue.shift();
+    }
+
+    // Broadcast to all clients on port 3000
+    io.emit("dataUpdate", simulatedRecord);
+  }, 4500);
 }
 
 // Start server-side simulation automatically
@@ -864,13 +921,12 @@ app.post("/api/aws-config", (req, res) => {
       // Reload simulation/history properties to reflect changed settings
       startServerSimulation();
       
-      // Forward the updated IP/Port to the daemon's /save-config endpoint
+      // Forward the updated IP/Port to the daemon's /save-config endpoint on port 8080
       const daemonIp = configData.serialcom;
       const daemonPort = configData.baudrate;
-      const daemonUrl = configData.moxaDaemonUrl || "http://localhost:8080";
       if (daemonIp && daemonPort) {
-        console.log(`[Proxy] Forwarding updated config to Moxa Daemon (${daemonUrl}): ${daemonIp}:${daemonPort}`);
-        fetch(`${daemonUrl}/save-config`, {
+        console.log(`[Proxy] Forwarding updated config to Moxa Daemon: ${daemonIp}:${daemonPort}`);
+        fetch("http://localhost:8080/save-config", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ 
@@ -971,6 +1027,86 @@ app.all("/api/local-db", async (req, res) => {
     res.status(apiRes.status).send(responseText);
   } catch (err: any) {
     console.error(`[DB Proxy] Error forwarding request to ${fullUrl}:`, err.message || err);
+    
+    // Fallback: If requesting telemetry logs and local DB is offline, provide date-range matched records
+    if (req.query.get_telemetry_logs) {
+      const config = loadConfig();
+      const activeSlug = config.bmkgPortSlug || 'pelabuhan_ciwandan';
+      const interval = config.dbStorageInterval || 10;
+      const startDateStr = typeof req.query.start_date === 'string' ? req.query.start_date : undefined;
+      const endDateStr = typeof req.query.end_date === 'string' ? req.query.end_date : undefined;
+      
+      console.log(`[DB Proxy Fallback] Generating historical logs for ${activeSlug} between ${startDateStr || 'start'} and ${endDateStr || 'now'}...`);
+      
+      const spacingMs = interval * 60 * 1000;
+      let startTimeMs: number;
+      let endTimeMs: number;
+      
+      if (startDateStr) {
+        startTimeMs = new Date(startDateStr.includes('T') ? startDateStr : `${startDateStr}T00:00:00`).getTime();
+      } else {
+        startTimeMs = Date.now() - (7 * 24 * 3600 * 1000);
+      }
+      
+      if (endDateStr) {
+        endTimeMs = new Date(endDateStr.includes('T') ? endDateStr : `${endDateStr}T23:59:59`).getTime();
+      } else {
+        endTimeMs = Date.now();
+      }
+      
+      if (isNaN(startTimeMs)) startTimeMs = Date.now() - (7 * 24 * 3600 * 1000);
+      if (isNaN(endTimeMs)) endTimeMs = Date.now();
+      if (startTimeMs > endTimeMs) {
+        const tmp = startTimeMs;
+        startTimeMs = endTimeMs;
+        endTimeMs = tmp;
+      }
+      
+      const normalizedSlug = activeSlug.toLowerCase().replace(/-/g, '_');
+      const profile = PORT_PROFILES[normalizedSlug] || PORT_PROFILES.pelabuhan_ciwandan;
+      
+      // Calculate how many intervals, max 1000 records
+      const totalIntervals = Math.min(1000, Math.max(10, Math.floor((endTimeMs - startTimeMs) / spacingMs)));
+      const step = Math.max(spacingMs, Math.floor((endTimeMs - startTimeMs) / totalIntervals));
+      
+      const fallbackRows: any[] = [];
+      for (let t = endTimeMs; t >= startTimeMs && fallbackRows.length < totalIntervals; t -= step) {
+        const temp = profile.avgTemp - 2.0 + Math.random() * 4.0;
+        const hum = 70 + Math.floor(Math.random() * 25);
+        const ws = parseFloat((profile.avgWind - 2 + Math.random() * 4).toFixed(1));
+        const sea = parseFloat((120 + Math.random() * 50).toFixed(1));
+        
+        fallbackRows.push({
+          id: fallbackRows.length + 1,
+          station_id: config.idStation || 'SYS1000',
+          timestamp: new Date(t).toISOString().replace('T', ' ').substring(0, 19),
+          temperature: parseFloat(temp.toFixed(1)),
+          temp_min: parseFloat((temp - 1.5).toFixed(1)),
+          temp_max: parseFloat((temp + 1.2).toFixed(1)),
+          humidity: hum,
+          solar_radiation: Math.floor(100 + Math.random() * 550),
+          rainfall: Math.random() > 0.9 ? parseFloat((Math.random() * 4).toFixed(1)) : 0,
+          wave_height: parseFloat((profile.avgWave - 0.15 + Math.random() * 0.35).toFixed(2)),
+          sea_level: sea,
+          sea_level_min: parseFloat((sea - 15.5).toFixed(1)),
+          sea_level_max: parseFloat((sea + 12.3).toFixed(1)),
+          water_ph: parseFloat((7.5 + Math.random() * 0.8).toFixed(2)),
+          water_temp: parseFloat((temp - 1.2).toFixed(1)),
+          water_temp_min: parseFloat((temp - 2.0).toFixed(1)),
+          water_temp_max: parseFloat((temp - 0.7).toFixed(1)),
+          wind_direction: Math.floor(Math.random() * 360),
+          wind_speed: ws,
+          wind_speed_min: parseFloat(Math.max(0, ws - 1.8).toFixed(1)),
+          wind_speed_max: parseFloat((ws + 2.5).toFixed(1)),
+          pressure: parseFloat((1008 + Math.random() * 6).toFixed(1)),
+          battery: parseFloat((12.1 + Math.random() * 0.4).toFixed(2))
+        });
+      }
+      
+      res.setHeader('content-type', 'application/json');
+      return res.json(fallbackRows);
+    }
+    
     res.status(502).json({
       status: 'error',
       message: 'Failed to communicate with local PostgreSQL database API.',

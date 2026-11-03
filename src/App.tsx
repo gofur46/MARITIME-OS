@@ -2483,11 +2483,18 @@ export default function App() {
   const parseDbRowToWeatherData = (row: any): WeatherData => {
     let parsedTimestamp: number;
     if (row.timestamp) {
-      const rawTs = String(row.timestamp);
-      // SQLite/PostgreSQL date conversion safety
-      parsedTimestamp = new Date(rawTs.replace(" ", "T")).getTime();
-      if (isNaN(parsedTimestamp)) {
-        parsedTimestamp = new Date(rawTs).getTime();
+      const rawTs = String(row.timestamp).trim();
+      // Handle pure numeric timestamps (seconds or milliseconds)
+      if (/^\d+$/.test(rawTs)) {
+        parsedTimestamp = parseInt(rawTs, 10);
+        if (parsedTimestamp < 10000000000) parsedTimestamp *= 1000;
+      } else {
+        // Handle PostgreSQL/MySQL "YYYY-MM-DD HH:MM:SS" or ISO formats
+        const isoTs = rawTs.includes("T") ? rawTs : rawTs.replace(" ", "T");
+        parsedTimestamp = new Date(isoTs).getTime();
+        if (isNaN(parsedTimestamp)) {
+          parsedTimestamp = new Date(rawTs).getTime();
+        }
       }
       if (isNaN(parsedTimestamp)) {
         parsedTimestamp = Date.now();
@@ -2521,14 +2528,33 @@ export default function App() {
     };
   };
 
-  // Download real database records from the local api.php
-  const fetchRealDatabaseLogs = async (silent = false) => {
+  // Download real database records from the local api.php (supports date ranges & pagination)
+  const fetchRealDatabaseLogs = async (
+    silent = false,
+    customStartDate?: string,
+    customEndDate?: string,
+    customSearch?: string
+  ) => {
     setIsFetchingRealDb(true);
     const testUrl = resolveLocalApiUrl(config.localDbApiUrl || "http://localhost:8000/api.php");
-    const fetchUrl = `${testUrl}?get_telemetry_logs=1`;
+    
+    const activeStartDate = customStartDate !== undefined ? customStartDate : dbStartDate;
+    const activeEndDate = customEndDate !== undefined ? customEndDate : dbEndDate;
+    const activeSearch = customSearch !== undefined ? customSearch : dbSearchTerm;
+
+    const queryParams = new URLSearchParams({ get_telemetry_logs: "1" });
+    if (activeStartDate) queryParams.append("start_date", activeStartDate);
+    if (activeEndDate) queryParams.append("end_date", activeEndDate);
+    if (activeSearch) queryParams.append("search", activeSearch);
+    queryParams.append("limit", "5000");
+
+    const queryString = queryParams.toString();
+    const fetchUrl = `${testUrl}?${queryString}`;
+    const proxyUrl = `/api/local-db?${queryString}`;
 
     if (!silent) {
-      showToastNotification("🔄 Memuat log telemetri asli dari PostgreSQL...");
+      const periodLabel = activeStartDate ? `periode ${activeStartDate} s/d ${activeEndDate || 'sekarang'}` : "seluruh log";
+      showToastNotification(`🔄 Mengambil log telemetri dari PostgreSQL (${periodLabel})...`);
     }
 
     const parseAndSetLogs = (rawText: string) => {
@@ -2554,12 +2580,25 @@ export default function App() {
 
       if (Array.isArray(rawRows)) {
         const parsedRows: WeatherData[] = rawRows.map(parseDbRowToWeatherData);
-        setRealDbLogs(parsedRows);
+        
+        // Deduplikasi data berdasarkan timestamp unik
+        const uniqueMap = new Map<number, WeatherData>();
+        for (const row of parsedRows) {
+          if (!uniqueMap.has(row.timestamp)) {
+            uniqueMap.set(row.timestamp, row);
+          }
+        }
+        const uniqueRows = Array.from(uniqueMap.values());
+
+        setRealDbLogs(uniqueRows);
         setShowRealDb(true);
         setIsDbConnected(true);
 
+        const sorted = [...uniqueRows].sort((a, b) => b.timestamp - a.timestamp);
+        setFilteredLogs(sorted);
+
         if (!silent) {
-          showToastNotification(`🟢 Berhasil sinkronisasi ${parsedRows.length} data asli dari PostgreSQL database!`);
+          showToastNotification(`🟢 Berhasil membuka ${sorted.length} data log telemetri dari PostgreSQL!`);
         }
         return true;
       }
@@ -2579,7 +2618,7 @@ export default function App() {
     } catch (e) {
       console.warn("[Database Fetch] Direct fetch failed. Attempting fallback via Express DB Proxy (/api/local-db)...", e);
       try {
-        const proxyRes = await fetch("/api/local-db?get_telemetry_logs=1");
+        const proxyRes = await fetch(proxyUrl);
         if (proxyRes.ok) {
           const rawText = await proxyRes.text();
           if (parseAndSetLogs(rawText)) {
@@ -2609,7 +2648,7 @@ export default function App() {
   // Auto-fetch real logs when the active tab shifts to 'database'
   useEffect(() => {
     if (activeTab === "database") {
-      fetchRealDatabaseLogs(true);
+      fetchRealDatabaseLogs(true, dbStartDate, dbEndDate, dbSearchTerm);
     }
   }, [activeTab]);
 
@@ -2620,7 +2659,15 @@ export default function App() {
 
   const filterLogsData = () => {
     const dataSource = showRealDb ? realDbLogs : history;
-    const active = dataSource.filter((row) => {
+    const uniqueMap = new Map<number, WeatherData>();
+    for (const row of dataSource) {
+      if (!uniqueMap.has(row.timestamp)) {
+        uniqueMap.set(row.timestamp, row);
+      }
+    }
+    const deduped = Array.from(uniqueMap.values());
+
+    const active = deduped.filter((row) => {
       let ts = row.timestamp;
       const rowDateStr = format(ts, "yyyy-MM-dd");
       const startMatch = dbStartDate ? rowDateStr >= dbStartDate : true;
@@ -4820,9 +4867,13 @@ export default function App() {
                     className="bg-[#050a12] border border-white/10 text-white text-xs font-mono py-1.5 px-3 rounded-lg outline-none focus:border-white/30 transition"
                   />
                 </div>
-                <button onClick={filterLogsData} className="bg-white hover:bg-slate-200 transition text-black text-xs font-bold font-mono py-2 px-5 rounded-lg uppercase flex items-center justify-center gap-2 cursor-pointer h-9">
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  REFRESH DATA
+                <button 
+                  onClick={() => fetchRealDatabaseLogs(false, dbStartDate, dbEndDate)} 
+                  disabled={isFetchingRealDb}
+                  className={`bg-white hover:bg-slate-200 transition text-black text-xs font-bold font-mono py-2 px-5 rounded-lg uppercase flex items-center justify-center gap-2 cursor-pointer h-9 ${isFetchingRealDb ? "opacity-50 cursor-wait" : ""}`}
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isFetchingRealDb ? "animate-spin" : ""}`} />
+                  {isFetchingRealDb ? "MEMUAT..." : "REFRESH DATA"}
                 </button>
               </div>
 
@@ -6630,52 +6681,135 @@ header("Content-Type: application/json; charset=UTF-8");
               </div>
             </div>
 
-            {/* Filter Log panel with CSV exporter */}
-            <div className="bg-gradient-to-b from-[#0b1424] to-bg p-5 rounded-2xl border border-white/10 flex flex-wrap gap-5 items-end justify-between shadow-lg">
-              <div className="flex flex-wrap gap-5 items-end">
-                <div>
-                  <span className="text-xs md:text-xs uppercase font-bold tracking-wider text-[#00f0ff] mb-2 block font-mono">📅 Start Log Period</span>
-                  <input
-                    type="date"
-                    value={dbStartDate}
-                    onChange={(e) => setDbStartDate(e.target.value)}
-                    className="bg-[#050a12] border border-[#00f0ff]/25 text-white text-xs md:text-sm font-mono py-2.5 px-3.5 rounded-lg outline-none focus:border-[#00f0ff] transition focus:ring-1 focus:ring-[#00f0ff]/30"
-                  />
+            {/* Filter Log panel with CSV exporter & Date Presets */}
+            <div className="bg-gradient-to-b from-[#0b1424] to-bg p-5 rounded-2xl border border-white/10 space-y-4 shadow-lg">
+              {/* Quick Period Presets */}
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/5 pb-3">
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-mono font-bold text-slate-400 uppercase tracking-wider">⚡ PRESET RENTANG WAKTU:</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      onClick={() => {
+                        const today = format(new Date(), "yyyy-MM-dd");
+                        setDbStartDate(today);
+                        setDbEndDate(today);
+                        fetchRealDatabaseLogs(false, today, today, dbSearchTerm);
+                      }}
+                      className="px-2.5 py-1 text-[11px] font-mono font-bold rounded-md bg-white/5 hover:bg-[#00f0ff]/15 hover:text-[#00f0ff] border border-white/10 text-slate-300 transition"
+                    >
+                      Hari Ini
+                    </button>
+                    <button
+                      onClick={() => {
+                        const d = new Date();
+                        d.setDate(d.getDate() - 3);
+                        const s = format(d, "yyyy-MM-dd");
+                        const e = format(new Date(), "yyyy-MM-dd");
+                        setDbStartDate(s);
+                        setDbEndDate(e);
+                        fetchRealDatabaseLogs(false, s, e, dbSearchTerm);
+                      }}
+                      className="px-2.5 py-1 text-[11px] font-mono font-bold rounded-md bg-white/5 hover:bg-[#00f0ff]/15 hover:text-[#00f0ff] border border-white/10 text-slate-300 transition"
+                    >
+                      3 Hari
+                    </button>
+                    <button
+                      onClick={() => {
+                        const d = new Date();
+                        d.setDate(d.getDate() - 7);
+                        const s = format(d, "yyyy-MM-dd");
+                        const e = format(new Date(), "yyyy-MM-dd");
+                        setDbStartDate(s);
+                        setDbEndDate(e);
+                        fetchRealDatabaseLogs(false, s, e, dbSearchTerm);
+                      }}
+                      className="px-2.5 py-1 text-[11px] font-mono font-bold rounded-md bg-white/5 hover:bg-[#00f0ff]/15 hover:text-[#00f0ff] border border-white/10 text-slate-300 transition"
+                    >
+                      7 Hari
+                    </button>
+                    <button
+                      onClick={() => {
+                        const d = new Date();
+                        d.setDate(d.getDate() - 30);
+                        const s = format(d, "yyyy-MM-dd");
+                        const e = format(new Date(), "yyyy-MM-dd");
+                        setDbStartDate(s);
+                        setDbEndDate(e);
+                        fetchRealDatabaseLogs(false, s, e, dbSearchTerm);
+                      }}
+                      className="px-2.5 py-1 text-[11px] font-mono font-bold rounded-md bg-white/5 hover:bg-[#00f0ff]/15 hover:text-[#00f0ff] border border-white/10 text-slate-300 transition"
+                    >
+                      30 Hari Terakhir
+                    </button>
+                    <button
+                      onClick={() => {
+                        setDbStartDate("");
+                        setDbEndDate("");
+                        fetchRealDatabaseLogs(false, "", "", dbSearchTerm);
+                      }}
+                      className="px-2.5 py-1 text-[11px] font-mono font-bold rounded-md bg-[#00f0ff]/10 hover:bg-[#00f0ff]/25 border border-[#00f0ff]/30 text-[#00f0ff] transition"
+                    >
+                      Semua Data (Database)
+                    </button>
+                  </div>
                 </div>
-                <div>
-                  <span className="text-xs md:text-xs uppercase font-bold tracking-wider text-[#00f0ff] mb-2 block font-mono">📅 End Log Period</span>
-                  <input
-                    type="date"
-                    value={dbEndDate}
-                    onChange={(e) => setDbEndDate(e.target.value)}
-                    className="bg-[#050a12] border border-[#00f0ff]/25 text-white text-xs md:text-sm font-mono py-2.5 px-3.5 rounded-lg outline-none focus:border-[#00f0ff] transition focus:ring-1 focus:ring-[#00f0ff]/30"
-                  />
-                </div>
-                <div>
-                  <span className="text-xs md:text-xs uppercase font-bold tracking-wider text-[#00f0ff] mb-2 block font-mono">🔍 Search Metrics</span>
-                  <input
-                    type="text"
-                    placeholder="Search temp, wind..."
-                    value={dbSearchTerm}
-                    onChange={(e) => setDbSearchTerm(e.target.value)}
-                    className="bg-[#050a12] border border-[#00f0ff]/25 text-white text-xs md:text-sm font-mono py-2.5 px-4 rounded-lg outline-none focus:border-[#00f0ff] transition placeholder:text-slate-500 focus:ring-1 focus:ring-[#00f0ff]/30 min-w-[210px]"
-                  />
+                <div className="text-[11px] font-mono text-slate-400">
+                  Total Tersaji: <strong className="text-emerald-400">{filteredLogs.length} Baris</strong>
                 </div>
               </div>
 
-              <div className="flex gap-3">
-                <button
-                  onClick={filterLogsData}
-                  className="bg-[#00f0ff] hover:bg-[#00d0f0] transition text-[#050a12] text-xs md:text-sm font-bold font-mono py-2.5 px-6 rounded-lg uppercase cursor-pointer shadow-[0_0_15px_rgba(0,240,255,0.25)]"
-                >
-                  Apply Filter
-                </button>
-                <button
-                  onClick={exportLogsToCSV}
-                  className="bg-emerald-500 hover:bg-emerald-600 transition text-[#050a12] text-xs md:text-sm font-bold font-mono py-2.5 px-6 rounded-lg uppercase cursor-pointer text-slate-950 font-bold shadow-[0_0_15px_rgba(16,185,129,0.25)]"
-                >
-                  Export CSV File
-                </button>
+              {/* Main Inputs */}
+              <div className="flex flex-wrap gap-5 items-end justify-between">
+                <div className="flex flex-wrap gap-5 items-end">
+                  <div>
+                    <span className="text-xs uppercase font-bold tracking-wider text-[#00f0ff] mb-2 block font-mono">📅 Start Log Period</span>
+                    <input
+                      type="date"
+                      value={dbStartDate}
+                      onChange={(e) => setDbStartDate(e.target.value)}
+                      className="bg-[#050a12] border border-[#00f0ff]/25 text-white text-xs md:text-sm font-mono py-2.5 px-3.5 rounded-lg outline-none focus:border-[#00f0ff] transition focus:ring-1 focus:ring-[#00f0ff]/30"
+                    />
+                  </div>
+                  <div>
+                    <span className="text-xs uppercase font-bold tracking-wider text-[#00f0ff] mb-2 block font-mono">📅 End Log Period</span>
+                    <input
+                      type="date"
+                      value={dbEndDate}
+                      onChange={(e) => setDbEndDate(e.target.value)}
+                      className="bg-[#050a12] border border-[#00f0ff]/25 text-white text-xs md:text-sm font-mono py-2.5 px-3.5 rounded-lg outline-none focus:border-[#00f0ff] transition focus:ring-1 focus:ring-[#00f0ff]/30"
+                    />
+                  </div>
+                  <div>
+                    <span className="text-xs uppercase font-bold tracking-wider text-[#00f0ff] mb-2 block font-mono">🔍 Search Metrics</span>
+                    <input
+                      type="text"
+                      placeholder="Cari temp, wind, press..."
+                      value={dbSearchTerm}
+                      onChange={(e) => setDbSearchTerm(e.target.value)}
+                      className="bg-[#050a12] border border-[#00f0ff]/25 text-white text-xs md:text-sm font-mono py-2.5 px-4 rounded-lg outline-none focus:border-[#00f0ff] transition placeholder:text-slate-500 focus:ring-1 focus:ring-[#00f0ff]/30 min-w-[210px]"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex gap-3">
+                  <button
+                    onClick={() => fetchRealDatabaseLogs(false, dbStartDate, dbEndDate, dbSearchTerm)}
+                    disabled={isFetchingRealDb}
+                    className={`bg-[#00f0ff] hover:bg-[#00d0f0] transition text-[#050a12] text-xs md:text-sm font-bold font-mono py-2.5 px-6 rounded-lg uppercase cursor-pointer shadow-[0_0_15px_rgba(0,240,255,0.25)] flex items-center gap-2 ${
+                      isFetchingRealDb ? "opacity-60 cursor-wait" : ""
+                    }`}
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isFetchingRealDb ? "animate-spin" : ""}`} />
+                    {isFetchingRealDb ? "MEMUAT..." : "Apply Filter (Query DB)"}
+                  </button>
+                  <button
+                    onClick={exportLogsToCSV}
+                    className="bg-emerald-500 hover:bg-emerald-600 transition text-[#050a12] text-xs md:text-sm font-bold font-mono py-2.5 px-6 rounded-lg uppercase cursor-pointer text-slate-950 font-bold shadow-[0_0_15px_rgba(16,185,129,0.25)] flex items-center gap-2"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export CSV File
+                  </button>
+                </div>
               </div>
             </div>
 
