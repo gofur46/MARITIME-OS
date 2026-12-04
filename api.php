@@ -14,7 +14,7 @@ $host = "localhost";
 $port = "5432"; // Standard PostgreSQL Port
 $dbname = "db_pelabuhan_telemetry"; // Pastikan database ini sudah dibuat di PostgreSQL Anda
 $username = "postgres"; // Username PostgreSQL Anda
-$password = "Admin123"; // Password PostgreSQL Anda
+$password = "Admin123"; // Ganti dengan password postgres Anda
 
 try {
     $conn = new PDO("pgsql:host=$host;port=$port;dbname=$dbname", $username, $password);
@@ -172,55 +172,41 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['get_moxa_status'])) {
     exit();
 }
 
-// 2. GET Request: Ambil data dari tabel tbl_sensor_logs untuk ditampilkan di Dashboard (Mendukung rentang tanggal & data lama)
+// 2. GET Request: Ambil data dari tabel tbl_sensor_logs (Mendukung rentang tanggal lama)
 if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['get_telemetry_logs'])) {
     try {
         $where = ["1=1"];
         $params = [];
 
-        // Filter rentang tanggal awal (Start Date)
+        // 1. Filter tanggal awal (Start Date)
         if (!empty($_GET['start_date'])) {
             $startDate = trim($_GET['start_date']);
-            if (strlen($startDate) === 10) {
-                $startDate .= " 00:00:00";
-            }
+            if (strlen($startDate) === 10) $startDate .= " 00:00:00";
             $where[] = "timestamp >= :start_date";
             $params[':start_date'] = $startDate;
         }
 
-        // Filter rentang tanggal akhir (End Date)
+        // 2. Filter tanggal akhir (End Date)
         if (!empty($_GET['end_date'])) {
             $endDate = trim($_GET['end_date']);
-            if (strlen($endDate) === 10) {
-                $endDate .= " 23:59:59";
-            }
+            if (strlen($endDate) === 10) $endDate .= " 23:59:59";
             $where[] = "timestamp <= :end_date";
             $params[':end_date'] = $endDate;
         }
 
-        // Filter pencarian teks/angka (station_id, metrik, dll)
+        // 3. Filter pencarian teks/angka (opsional)
         if (!empty($_GET['search'])) {
             $search = '%' . trim($_GET['search']) . '%';
-            $where[] = "(station_id ILIKE :search OR CAST(temperature AS TEXT) LIKE :search OR CAST(wind_speed AS TEXT) LIKE :search OR CAST(pressure AS TEXT) LIKE :search)";
+            $where[] = "(station_id ILIKE :search OR CAST(temperature AS TEXT) LIKE :search OR CAST(wind_speed AS TEXT) LIKE :search)";
             $params[':search'] = $search;
         }
 
         $whereClause = implode(" AND ", $where);
 
-        // Batas pengambilan data dinamis: jika ada filter rentang tanggal, izinkan hingga 5000 baris agar log lama terbuka penuh
-        $limit = 1000;
-        if (isset($_GET['limit'])) {
-            $reqLimit = (int)$_GET['limit'];
-            if ($reqLimit > 0) {
-                $limit = min($reqLimit, 10000); // maksimal 10.000 baris per request
-            }
-        } elseif (!empty($_GET['start_date']) || !empty($_GET['end_date'])) {
-            $limit = 5000;
-        }
-
+        // Jika user memilih rentang tanggal, ambil hingga 5.000 baris agar log tanggal tersebut keluar semua
+        $limit = isset($_GET['limit']) ? min((int)$_GET['limit'], 10000) : (!empty($_GET['start_date']) ? 5000 : 1000);
         $offset = isset($_GET['offset']) ? max(0, (int)$_GET['offset']) : 0;
 
-        // Gunakan DISTINCT ON (timestamp) agar jika ada data ganda pada jam yang sama, diambil 1 data terbaru saja
         $sql = "SELECT DISTINCT ON (timestamp) * FROM tbl_sensor_logs WHERE $whereClause ORDER BY timestamp DESC, id DESC LIMIT $limit OFFSET $offset";
         $stmt = $conn->prepare($sql);
         $stmt->execute($params);
@@ -230,24 +216,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['get_telemetry_logs'])) 
     } catch (PDOException $e) {
         http_response_code(500);
         echo json_encode(["status" => "error", "message" => "Fetch Logs Failed: " . $e->getMessage()]);
-    }
-    exit();
-}
-
-// 2b. GET Request: Ambil ringkasan total dan rentang tanggal data yang tersedia di PostgreSQL
-if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['get_logs_summary'])) {
-    try {
-        $stmt = $conn->query("SELECT COUNT(*) as total_records, MIN(timestamp) as oldest_log, MAX(timestamp) as newest_log FROM tbl_sensor_logs");
-        $summary = $stmt->fetch(PDO::FETCH_ASSOC);
-        echo json_encode([
-            "status" => "success",
-            "total_records" => (int)($summary['total_records'] ?? 0),
-            "oldest_log" => $summary['oldest_log'] ?? null,
-            "newest_log" => $summary['newest_log'] ?? null
-        ]);
-    } catch (PDOException $e) {
-        http_response_code(500);
-        echo json_encode(["status" => "error", "message" => "Summary Failed: " . $e->getMessage()]);
     }
     exit();
 }

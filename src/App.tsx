@@ -43,14 +43,11 @@ import {
   Shield,
   Volume2,
   VolumeX,
-  Download,
-  Printer,
 } from "lucide-react";
 import { AreaChart, Area, LineChart, Line, BarChart, Bar, Cell, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, ReferenceLine } from "recharts";
 import { WeatherData, AlertLevel, PortInstruction } from "./types";
 import { format } from "date-fns";
 import { io as ioClient } from "socket.io-client";
-import { downloadManualBookFile, printManualBook } from "./utils/manualBookGenerator";
 
 // Create Yesterday's baseline climatology averages for our math
 const CLIMATOLOGY_AVG = {
@@ -824,6 +821,7 @@ export const BMKG_PORTS_LIST: BmkgPortOption[] = [
 
 const resolveLocalApiUrl = (urlStr: string) => {
   if (!urlStr) return urlStr;
+  if (urlStr.startsWith("/")) return urlStr;
   const currentHost = window.location.hostname;
 
   // If we are in the cloud preview sandbox, DO NOT translate localhost loopback!
@@ -837,6 +835,36 @@ const resolveLocalApiUrl = (urlStr: string) => {
     return urlStr.replace(/(localhost|127\.0\.0\.1)/g, currentHost);
   }
   return urlStr;
+};
+
+const fetchLocalDbWithProxy = async (configuredUrl: string, queryString = "", init?: RequestInit): Promise<Response> => {
+  const directBase = resolveLocalApiUrl(configuredUrl || "http://localhost:8000/api.php");
+  const currentHost = typeof window !== "undefined" ? window.location.hostname : "localhost";
+  const isCloudPreview = currentHost.includes("run.app") || currentHost.includes("aistudio") || currentHost.includes("google.com");
+  const isLanClient = Boolean(currentHost && currentHost !== "localhost" && currentHost !== "127.0.0.1" && !isCloudPreview);
+  const isHttps = typeof window !== "undefined" && window.location.protocol === "https:";
+
+  const proxyUrl = `/api/local-db${queryString}`;
+  const directUrl = directBase.startsWith("/") ? `${directBase}${queryString}` : `${directBase}${queryString}`;
+
+  // Untuk client yang mengakses IP Server (LAN) atau HTTPS, dahulukan Express Proxy (/api/local-db) di port 3000
+  // agar tidak gagal atau menunggu timeout firewall pada port 8000.
+  const orderedUrls =
+    isLanClient || isHttps || directBase === "/api/local-db"
+      ? Array.from(new Set([proxyUrl, directUrl]))
+      : Array.from(new Set([directUrl, proxyUrl]));
+
+  let lastErr: unknown = null;
+  for (const target of orderedUrls) {
+    try {
+      const res = await fetch(target, init);
+      if (res.ok) return res;
+      lastErr = new Error(`HTTP ${res.status} (${target})`);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("Gagal terhubung ke API database lokal.");
 };
 
 export default function App() {
@@ -1056,12 +1084,21 @@ export default function App() {
   // --- MULAI TAMBAHAN: AUTO-SYNC CLIENT KE SERVER (VERSI SEMPURNA) ---
   useEffect(() => {
     const initClientState = async () => {
+      let activeDbApiUrl = config.localDbApiUrl || "http://localhost:8000/api.php";
+
       // 1. Ambil config dari Express backend jika tersedia
       try {
         const expressConfigRes = await fetch("/api/aws-config");
         if (expressConfigRes.ok) {
           const serverConfig = await expressConfigRes.json();
           if (serverConfig && Object.keys(serverConfig).length > 0) {
+            if (serverConfig.localDbApiUrl) {
+              activeDbApiUrl = serverConfig.localDbApiUrl;
+            }
+            if (serverConfig.bmkgPortSlug) {
+              const normalizedServerSlug = String(serverConfig.bmkgPortSlug).replace(/-/g, "_");
+              setIsCustomBmkgPort(!BMKG_PORTS_LIST.some((p) => p.slug === normalizedServerSlug));
+            }
             setConfig(prev => {
               const newConfig = {
                 ...prev,
@@ -1075,12 +1112,10 @@ export default function App() {
       } catch (err) {
         console.warn("Failed to load config from Express server:", err);
       }
-
-      const apiUrl = resolveLocalApiUrl(config.localDbApiUrl || 'http://localhost:8000/api.php');
       
-      // 2. Ambil config dari PHP & Set Mapping Sensor ke Moxa Presets
+      // 2. Ambil config dari PHP / Proxy & Set Mapping Sensor ke Moxa Presets
       try {
-        const configRes = await fetch(`${apiUrl}?get_moxa_config=1`);
+        const configRes = await fetchLocalDbWithProxy(activeDbApiUrl, "?get_moxa_config=1");
         if (configRes.ok) {
           const serverConfig = await configRes.json();
           const moxaSensors = {
@@ -1105,69 +1140,38 @@ export default function App() {
         }
       } catch (err) { }
   
-      // 2. Tarik Data Riwayat (History) Asli dari Database agar Grafik & Angka Sama Persis!
+      // 3. Tarik Data Riwayat (History) Asli dari Database agar Grafik & Angka Sama Persis!
       try {
-        let rawRows;
-        let success = false;
-        
-        try {
-          console.log(`[Init State] Attempting direct history fetch from: ${apiUrl}?get_telemetry_logs=1`);
-          const logRes = await fetch(`${apiUrl}?get_telemetry_logs=1`);
-          if (logRes.ok) {
-            const rawText = await logRes.text();
-            try { 
-              rawRows = JSON.parse(rawText.trim()); 
-            } catch (err) {
-              const matches = rawText.match(/\[\s*\{[^]*\}\s*\]/g);
-              if (matches && matches.length > 0) rawRows = JSON.parse(matches[matches.length - 1]);
-            }
-            if (rawRows && Array.isArray(rawRows.data)) rawRows = rawRows.data;
-            if (Array.isArray(rawRows)) {
-              success = true;
-            }
+        const logRes = await fetchLocalDbWithProxy(activeDbApiUrl, "?get_telemetry_logs=1&limit=1000");
+        if (logRes.ok) {
+          const rawText = await logRes.text();
+          let rawRows;
+          try { 
+            rawRows = JSON.parse(rawText.trim()); 
+          } catch (err) {
+            const matches = rawText.match(/\[\s*\{[^]*\}\s*\]/g);
+            if (matches && matches.length > 0) rawRows = JSON.parse(matches[matches.length - 1]);
           }
-        } catch (err) {
-          console.warn("[Init State] Direct history fetch failed. Attempting fallback via Express Proxy...");
-        }
+          if (rawRows && Array.isArray(rawRows.data)) rawRows = rawRows.data;
 
-        // Fallback to Express Proxy if direct fetch didn't succeed
-        if (!success) {
-          try {
-            const proxyRes = await fetch("/api/local-db?get_telemetry_logs=1");
-            if (proxyRes.ok) {
-              const rawText = await proxyRes.text();
-              try { 
-                rawRows = JSON.parse(rawText.trim()); 
-              } catch (err) {
-                const matches = rawText.match(/\[\s*\{[^]*\}\s*\]/g);
-                if (matches && matches.length > 0) rawRows = JSON.parse(matches[matches.length - 1]);
-              }
-              if (rawRows && Array.isArray(rawRows.data)) rawRows = rawRows.data;
-              if (Array.isArray(rawRows)) {
-                success = true;
-                console.log("[Init State] Successfully loaded history from Express DB Proxy!");
-              }
-            }
-          } catch (proxyErr) {
-            console.error("[Init State] Fallback Express Proxy history fetch also failed:", proxyErr);
+          if (Array.isArray(rawRows) && rawRows.length > 0) {
+            const parsedHistory = rawRows.map(parseDbRowToWeatherData).reverse();
+            
+            // Simpan ke state history (untuk keperluan live data)
+            setHistory(parsedHistory);
+            localStorage.setItem('aws_history_logs', JSON.stringify(parsedHistory));
+            
+            // Simpan ke realDbLogs dan aktifkan tampilan database
+            setRealDbLogs(parsedHistory);
+            setShowRealDb(true);
+            setIsDbConnected(true);
+            
+            console.log("🟢 Sinkronisasi History DB & Config selesai!");
           }
         }
-  
-        if (success && Array.isArray(rawRows) && rawRows.length > 0) {
-          const parsedHistory = rawRows.map(parseDbRowToWeatherData).reverse();
-          
-          // Simpan ke state history (untuk keperluan live data)
-          setHistory(parsedHistory);
-          localStorage.setItem('aws_history_logs', JSON.stringify(parsedHistory));
-          
-          // 🔥 TAMBAHKAN: Simpan ke realDbLogs dan aktifkan tampilan database
-          setRealDbLogs(parsedHistory);
-          setShowRealDb(true);
-          setIsDbConnected(true);
-          
-          console.log("🟢 Sinkronisasi History DB & Config selesai!");
-        }
-      } catch (err) { }
+      } catch (err) {
+        console.warn("[Init State] Failed to load initial history:", err);
+      }
     };
   
     initClientState();
@@ -1233,7 +1237,11 @@ export default function App() {
   const [isManualModalOpen, setIsManualModalOpen] = useState(false);
   const [activeManualChapter, setActiveManualChapter] = useState<"intro" | "realtime" | "option" | "database" | "troubleshoot" | "bmkg">("intro");
   const [lastBmkgFetched, setLastBmkgFetched] = useState<string>("Preseed Data");
-  const [bmkgSource, setBmkgSource] = useState<"static" | "live" | "cache" | "stale-cache">("static");
+  const [bmkgSource, setBmkgSource] = useState<"static" | "live" | "cache" | "stale-cache" | "simulasi maritim">("static");
+  const [isCustomBmkgPort, setIsCustomBmkgPort] = useState<boolean>(() => {
+    const normalized = (initialConfig.bmkgPortSlug || "pelabuhan_ciwandan").replace(/-/g, "_");
+    return !BMKG_PORTS_LIST.some((p) => p.slug === normalized);
+  });
   const [showTelemetryPopup, setShowTelemetryPopup] = useState(false);
   const [isLoadingBmkg, setIsLoadingBmkg] = useState<boolean>(false);
   const [bmkgErrorMsg, setBmkgErrorMsg] = useState<string>("");
@@ -1527,11 +1535,8 @@ export default function App() {
         // Lewati ke PHP fallback
       }
 
-      // 2. Fallback ke PHP API
-      const testUrl = resolveLocalApiUrl(config.localDbApiUrl || "http://localhost:8000/api.php");
-      const moxaStatusUrl = `${testUrl}?get_moxa_status=1`;
       try {
-        const res = await fetch(moxaStatusUrl);
+        const res = await fetchLocalDbWithProxy(config.localDbApiUrl || "http://localhost:8000/api.php", "?get_moxa_status=1");
         if (res.ok) {
           const rawText = await res.text();
           let parsed;
@@ -1570,9 +1575,8 @@ export default function App() {
   // Auto-connect and check database on mount (helpful when laptop restarts and dev environment boots)
   useEffect(() => {
     const autoTestConnection = async () => {
-      const testUrl = resolveLocalApiUrl(config.localDbApiUrl || "http://localhost:8000/api.php");
       try {
-        const res = await fetch(testUrl, { method: "GET" });
+        const res = await fetchLocalDbWithProxy(config.localDbApiUrl || "http://localhost:8000/api.php", "", { method: "GET" });
         if (res.ok) {
           const parsed = await res.json();
           setIsDbConnected(true);
@@ -1609,7 +1613,8 @@ export default function App() {
 
   // Gracefully post log data to local PostgreSQL database API and synchronize with Cloud endpoints
   const postLogToLocalPostgres = async (record: WeatherData) => {
-    const url = resolveLocalApiUrl(config.localDbApiUrl || "http://localhost:8000/api.php");
+    const configuredDbUrl = config.localDbApiUrl || "http://localhost:8000/api.php";
+    const url = resolveLocalApiUrl(configuredDbUrl);
     const payload = {
       station_id: config.idStation || "AWS001",
       timestamp: formatSqlDateTime(record.timestamp),
@@ -1634,9 +1639,9 @@ export default function App() {
       wind_speed_max: record.windSpeedMax !== undefined ? record.windSpeedMax : parseFloat((record.windSpeed + 2.5).toFixed(1)),
     };
 
-    // 1. Post to Local PostgreSQL (api.php)
+    // 1. Post to Local PostgreSQL (api.php) via Proxy-aware helper
     try {
-      const response = await fetch(url, {
+      const response = await fetchLocalDbWithProxy(configuredDbUrl, "", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -2386,36 +2391,40 @@ export default function App() {
     }, 3000);
   };
 
-  const handleDownloadManualBook = () => {
-    try {
-      downloadManualBookFile(config);
-      showToastNotification("🟢 Buku Manual AWS berhasil diunduh!");
-    } catch (err) {
-      console.error("Gagal mengunduh manual book:", err);
-      showToastNotification("🔴 Gagal mengunduh manual book");
-    }
-  };
-
-  const handlePrintManualBook = () => {
-    try {
-      printManualBook(config);
-      showToastNotification("🖨️ Membuka dokumen panduan / cetak...");
-    } catch (err) {
-      console.error("Gagal membuka dokumen cetak:", err);
-      showToastNotification("🔴 Gagal membuka dokumen cetak");
-    }
-  };
-
   const [systemAlert, setSystemAlert] = useState<string | null>(null);
 
-  const fetchBmkgLive = async (slugToFetch?: string | boolean, showToast = false) => {
+  const persistBmkgPortConfig = async (newCfg: typeof config) => {
+    setConfig(newCfg);
+    localStorage.setItem("aws_config", JSON.stringify(newCfg));
+    try {
+      await fetch("/api/aws-config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          _bmkgOnly: true,
+          bmkgPortSlug: newCfg.bmkgPortSlug,
+          bmkgPortLabel: newCfg.bmkgPortLabel,
+          stationName: newCfg.stationName,
+        }),
+      });
+    } catch (e) {
+      console.warn("Could not persist BMKG port selection to server:", e);
+    }
+  };
+
+  const hasMountedBmkgRef = useRef(false);
+
+  const fetchBmkgLive = async (slugToFetch?: string | boolean, showToast = false, forceRefresh = false) => {
     setIsLoadingBmkg(true);
     setBmkgErrorMsg("");
-    const actualShowToast = typeof slugToFetch === "boolean" ? slugToFetch : showToast;
-    const isRefresh = slugToFetch === true || showToast === true;
-    const targetSlug = slugToFetch && typeof slugToFetch === "string" ? slugToFetch : config.bmkgPortSlug || "pelabuhan-ciwandan";
+    const isManualRefreshArg = typeof slugToFetch === "boolean";
+    const actualShowToast = isManualRefreshArg ? slugToFetch : showToast;
+    const isRefresh = isManualRefreshArg ? slugToFetch : forceRefresh;
+    const targetSlug = (slugToFetch && typeof slugToFetch === "string" ? slugToFetch : config.bmkgPortSlug || "pelabuhan_ciwandan")
+      .trim()
+      .toLowerCase();
     try {
-      const portQuery = `?port=${targetSlug}${isRefresh ? "&refresh=true" : ""}`;
+      const portQuery = `?port=${encodeURIComponent(targetSlug)}${isRefresh ? "&refresh=true" : ""}`;
       const res = await fetch(`/api/bmkg${portQuery}`);
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
@@ -2427,7 +2436,7 @@ export default function App() {
         const formatTime = format(new Date(dataJson.lastUpdated), "dd MMM yy, HH:mm:ss");
         setLastBmkgFetched(formatTime);
         if (actualShowToast) {
-          showToastNotification(`🟢 BMKG MARITIM BERHASIL DISINKRONKAN (${dataJson.source.toUpperCase()})`);
+          showToastNotification(`🟢 BMKG MARITIM BERHASIL DISINKRONKAN (${String(dataJson.source || "LIVE").toUpperCase()})`);
         }
       } else {
         throw new Error(dataJson.error || "Format data JSON tidak valid");
@@ -2443,7 +2452,7 @@ export default function App() {
       setLastBmkgFetched(format(new Date(), "dd MMM yy, HH:mm:ss"));
 
       if (actualShowToast) {
-        showToastNotification(`🟡 SINKRON ONLINE DIALIKAN KE SIMULASI MARITIM LOKAL`);
+        showToastNotification(`🟡 SINKRON ONLINE DIALIHKAN KE SIMULASI MARITIM LOKAL`);
       }
     } finally {
       setIsLoadingBmkg(false);
@@ -2451,12 +2460,16 @@ export default function App() {
   };
 
   useEffect(() => {
-    fetchBmkgLive(config.bmkgPortSlug, false);
+    const slug = (config.bmkgPortSlug || "").trim();
+    if (!slug) return;
+    const shouldToast = hasMountedBmkgRef.current;
+    hasMountedBmkgRef.current = true;
+    fetchBmkgLive(slug, shouldToast, false);
 
     // Auto-sync every 1 hour (3600000ms)
     const intervalId = setInterval(() => {
       console.log("[Auto-Refresh] Commencing hourly BMKG marine forecast sync...");
-      fetchBmkgLive(config.bmkgPortSlug, true);
+      fetchBmkgLive(slug, true, true);
     }, 3600000);
 
     return () => clearInterval(intervalId);
@@ -2483,18 +2496,11 @@ export default function App() {
   const parseDbRowToWeatherData = (row: any): WeatherData => {
     let parsedTimestamp: number;
     if (row.timestamp) {
-      const rawTs = String(row.timestamp).trim();
-      // Handle pure numeric timestamps (seconds or milliseconds)
-      if (/^\d+$/.test(rawTs)) {
-        parsedTimestamp = parseInt(rawTs, 10);
-        if (parsedTimestamp < 10000000000) parsedTimestamp *= 1000;
-      } else {
-        // Handle PostgreSQL/MySQL "YYYY-MM-DD HH:MM:SS" or ISO formats
-        const isoTs = rawTs.includes("T") ? rawTs : rawTs.replace(" ", "T");
-        parsedTimestamp = new Date(isoTs).getTime();
-        if (isNaN(parsedTimestamp)) {
-          parsedTimestamp = new Date(rawTs).getTime();
-        }
+      const rawTs = String(row.timestamp);
+      // SQLite/PostgreSQL date conversion safety
+      parsedTimestamp = new Date(rawTs.replace(" ", "T")).getTime();
+      if (isNaN(parsedTimestamp)) {
+        parsedTimestamp = new Date(rawTs).getTime();
       }
       if (isNaN(parsedTimestamp)) {
         parsedTimestamp = Date.now();
@@ -2528,37 +2534,24 @@ export default function App() {
     };
   };
 
-  // Download real database records from the local api.php (supports date ranges & pagination)
-  const fetchRealDatabaseLogs = async (
-    silent = false,
-    customStartDate?: string,
-    customEndDate?: string,
-    customSearch?: string
-  ) => {
+  // Download real database records from the local api.php / Express DB Proxy
+  const fetchRealDatabaseLogs = async (silent = false) => {
     setIsFetchingRealDb(true);
-    const testUrl = resolveLocalApiUrl(config.localDbApiUrl || "http://localhost:8000/api.php");
-    
-    const activeStartDate = customStartDate !== undefined ? customStartDate : dbStartDate;
-    const activeEndDate = customEndDate !== undefined ? customEndDate : dbEndDate;
-    const activeSearch = customSearch !== undefined ? customSearch : dbSearchTerm;
-
-    const queryParams = new URLSearchParams({ get_telemetry_logs: "1" });
-    if (activeStartDate) queryParams.append("start_date", activeStartDate);
-    if (activeEndDate) queryParams.append("end_date", activeEndDate);
-    if (activeSearch) queryParams.append("search", activeSearch);
-    queryParams.append("limit", "5000");
-
-    const queryString = queryParams.toString();
-    const fetchUrl = `${testUrl}?${queryString}`;
-    const proxyUrl = `/api/local-db?${queryString}`;
+    const params = new URLSearchParams({
+      get_telemetry_logs: "1",
+      limit: "5000",
+    });
+    if (dbStartDate) params.set("start_date", dbStartDate);
+    if (dbEndDate) params.set("end_date", dbEndDate);
+    if (dbSearchTerm.trim()) params.set("search", dbSearchTerm.trim());
+    const queryStr = `?${params.toString()}`;
 
     if (!silent) {
-      const periodLabel = activeStartDate ? `periode ${activeStartDate} s/d ${activeEndDate || 'sekarang'}` : "seluruh log";
-      showToastNotification(`🔄 Mengambil log telemetri dari PostgreSQL (${periodLabel})...`);
+      showToastNotification("🔄 Memuat log telemetri asli dari PostgreSQL...");
     }
 
     const parseAndSetLogs = (rawText: string) => {
-      let rawRows;
+      let rawRows: any;
       try {
         rawRows = JSON.parse(rawText.trim());
       } catch (err) {
@@ -2580,25 +2573,20 @@ export default function App() {
 
       if (Array.isArray(rawRows)) {
         const parsedRows: WeatherData[] = rawRows.map(parseDbRowToWeatherData);
-        
-        // Deduplikasi data berdasarkan timestamp unik
-        const uniqueMap = new Map<number, WeatherData>();
-        for (const row of parsedRows) {
-          if (!uniqueMap.has(row.timestamp)) {
-            uniqueMap.set(row.timestamp, row);
+        const dedupMap = new Map<number, WeatherData>();
+        parsedRows.forEach((item) => {
+          if (!dedupMap.has(item.timestamp)) {
+            dedupMap.set(item.timestamp, item);
           }
-        }
-        const uniqueRows = Array.from(uniqueMap.values());
+        });
+        const uniqueRows = Array.from(dedupMap.values());
 
         setRealDbLogs(uniqueRows);
         setShowRealDb(true);
         setIsDbConnected(true);
 
-        const sorted = [...uniqueRows].sort((a, b) => b.timestamp - a.timestamp);
-        setFilteredLogs(sorted);
-
         if (!silent) {
-          showToastNotification(`🟢 Berhasil membuka ${sorted.length} data log telemetri dari PostgreSQL!`);
+          showToastNotification(`🟢 Berhasil mengunduh ${uniqueRows.length} data asli dari PostgreSQL database!`);
         }
         return true;
       }
@@ -2606,49 +2594,25 @@ export default function App() {
     };
 
     try {
-      console.log(`[Database Fetch] Attempting direct fetch to: ${fetchUrl}`);
-      const res = await fetch(fetchUrl);
-      if (res.ok) {
-        const rawText = await res.text();
-        if (parseAndSetLogs(rawText)) {
-          return;
-        }
+      const res = await fetchLocalDbWithProxy(config.localDbApiUrl || "http://localhost:8000/api.php", queryStr);
+      const rawText = await res.text();
+      if (!parseAndSetLogs(rawText)) {
+        throw new Error("Respon API database tidak valid");
       }
-      throw new Error(`Direct fetch was not successful or returned invalid data`);
     } catch (e) {
-      console.warn("[Database Fetch] Direct fetch failed. Attempting fallback via Express DB Proxy (/api/local-db)...", e);
-      try {
-        const proxyRes = await fetch(proxyUrl);
-        if (proxyRes.ok) {
-          const rawText = await proxyRes.text();
-          if (parseAndSetLogs(rawText)) {
-            console.log("[Database Fetch] Successfully loaded logs via Express DB Proxy!");
-            return;
-          }
-        }
-        throw new Error("Proxy fetch was not successful");
-      } catch (proxyErr) {
-        console.error("Failed to fetch database logs via both direct and proxy paths:", proxyErr);
-        if (!silent) {
-          const isHttps = window.location.protocol === "https:";
-          const isLocalApi = testUrl.includes("localhost") || testUrl.includes("127.0.0.1");
-
-          if (isHttps && isLocalApi) {
-            showToastNotification("⚠️ Keamanan Browser: Koneksi HTTPS memblokir HTTP lokal (Mixed Content). Jalankan Dashboard secara lokal atau matikan Mixed Content Shield browser Anda!");
-          } else {
-            showToastNotification("⚠️ Gagal memuat data! Periksa apakah PostgreSQL API dan Daemon Moxa Anda aktif.");
-          }
-        }
+      console.error("Failed to fetch database logs via direct and proxy paths:", e);
+      if (!silent) {
+        showToastNotification("⚠️ Gagal memuat data dari database! Pastikan service PostgreSQL & PHP API lokal di komputer server aktif.");
       }
     } finally {
       setIsFetchingRealDb(false);
     }
   };
 
-  // Auto-fetch real logs when the active tab shifts to 'database'
+  // Auto-fetch real logs when the active tab shifts to 'database' or 'analyst'
   useEffect(() => {
-    if (activeTab === "database") {
-      fetchRealDatabaseLogs(true, dbStartDate, dbEndDate, dbSearchTerm);
+    if (activeTab === "database" || activeTab === "analyst") {
+      fetchRealDatabaseLogs(true);
     }
   }, [activeTab]);
 
@@ -2659,15 +2623,7 @@ export default function App() {
 
   const filterLogsData = () => {
     const dataSource = showRealDb ? realDbLogs : history;
-    const uniqueMap = new Map<number, WeatherData>();
-    for (const row of dataSource) {
-      if (!uniqueMap.has(row.timestamp)) {
-        uniqueMap.set(row.timestamp, row);
-      }
-    }
-    const deduped = Array.from(uniqueMap.values());
-
-    const active = deduped.filter((row) => {
+    const active = dataSource.filter((row) => {
       let ts = row.timestamp;
       const rowDateStr = format(ts, "yyyy-MM-dd");
       const startMatch = dbStartDate ? rowDateStr >= dbStartDate : true;
@@ -3241,8 +3197,13 @@ export default function App() {
     };
   };
 
-  // Export database metrics to CSV format
+  // Export database metrics to CSV format safely using Blob URL
   const exportLogsToCSV = () => {
+    if (!filteredLogs || filteredLogs.length === 0) {
+      showToastNotification("⚠️ Tidak ada data log untuk di-export pada rentang tanggal ini. Klik 'Apply Filter' atau 'SYNC & AMBIL DATA ASLI' terlebih dahulu.");
+      return;
+    }
+
     const headers = [
       "DateTime",
       "Temp (deg C)",
@@ -3290,15 +3251,26 @@ export default function App() {
       row.pressure,
     ]);
 
-    const csvContent = "data:text/csv;charset=utf-8," + [headers.join(","), ...rows.map((e) => e.join(","))].join("\n");
+    const escapeCsvCell = (val: unknown) => {
+      const str = String(val ?? "");
+      if (str.includes(",") || str.includes('"') || str.includes("\n")) {
+        return `"${str.replace(/"/g, '""')}"`;
+      }
+      return str;
+    };
 
-    const encodedUri = encodeURI(csvContent);
+    const csvText = [headers.map(escapeCsvCell).join(","), ...rows.map((r) => r.map(escapeCsvCell).join(","))].join("\r\n");
+    const blob = new Blob(["\uFEFF" + csvText], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+
     const link = document.createElement("a");
-    link.setAttribute("href", encodedUri);
-    link.setAttribute("download", `AWS_Marine_Export_${format(new Date(), "yyyyMMdd_HHmmss")}.csv`);
+    link.href = url;
+    link.download = `AWS_Marine_Export_${format(new Date(), "yyyyMMdd_HHmmss")}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToastNotification(`🟢 Berhasil mengunduh ${filteredLogs.length} baris data ke file CSV!`);
   };
 
   // --- CORE AI FORECAST ENGINE MATH (PORTED FROM YOUR CONCEPT) ---
@@ -3560,29 +3532,15 @@ export default function App() {
         </nav>
 
         {/* Station & Manual Book Indicator */}
-        <div className="mt-auto flex flex-col items-center gap-3 w-full px-2.5">
-          <div className="w-full flex flex-col gap-1.5">
-            <button
-              onClick={() => setIsManualModalOpen(true)}
-              className="w-full py-2 px-1 rounded-xl flex flex-col items-center gap-1.5 transition-all text-[10px] font-black uppercase tracking-wider font-sans border text-white border-white/10 bg-white/5 hover:bg-white hover:text-black hover:border-white cursor-pointer shadow-[0_0_12px_rgba(255,255,255,0.05)] group"
-              title="Klik untuk membuka Manual Pengoperasian & Buku Panduan"
-            >
-              <BookOpen className="w-4 h-4 text-white group-hover:scale-110 transition-transform" />
-              <span className="text-center text-[9px] leading-tight">MANUAL BOOK</span>
-            </button>
-
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                handleDownloadManualBook();
-              }}
-              className="w-full py-1.5 px-2 rounded-lg flex items-center justify-center gap-1.5 transition-all text-[9px] font-black uppercase tracking-wider font-sans border text-[#00f0ff] border-[#00f0ff]/30 bg-[#00f0ff]/10 hover:bg-[#00f0ff] hover:text-slate-950 cursor-pointer shadow-[0_0_10px_rgba(0,240,255,0.15)]"
-              title="Unduh file Buku Panduan AWS langsung ke komputer"
-            >
-              <Download className="w-3 h-3" />
-              <span>UNDUH BUKU</span>
-            </button>
-          </div>
+        <div className="mt-auto flex flex-col items-center gap-4 w-full px-2.5">
+          <button
+            onClick={() => setIsManualModalOpen(true)}
+            className="w-full py-2 px-1 rounded-xl flex flex-col items-center gap-1.5 transition-all text-[10px] font-black uppercase tracking-wider font-sans border text-white border-white/10 bg-white/5 hover:bg-white hover:text-black hover:border-white cursor-pointer shadow-[0_0_12px_rgba(255,255,255,0.05)] group"
+            title="Klik untuk membuka Manual Pengoperasian & Buku Panduan"
+          >
+            <BookOpen className="w-4 h-4 text-white group-hover:scale-110 transition-transform" />
+            <span className="text-center text-[9px] leading-tight">MANUAL BOOK</span>
+          </button>
 
           <div className="text-center w-full pt-2 border-t border-white/5">
             <div className="text-[10px] font-mono opacity-40 uppercase font-black text-slate-400">Station ID</div>
@@ -4867,13 +4825,9 @@ export default function App() {
                     className="bg-[#050a12] border border-white/10 text-white text-xs font-mono py-1.5 px-3 rounded-lg outline-none focus:border-white/30 transition"
                   />
                 </div>
-                <button 
-                  onClick={() => fetchRealDatabaseLogs(false, dbStartDate, dbEndDate)} 
-                  disabled={isFetchingRealDb}
-                  className={`bg-white hover:bg-slate-200 transition text-black text-xs font-bold font-mono py-2 px-5 rounded-lg uppercase flex items-center justify-center gap-2 cursor-pointer h-9 ${isFetchingRealDb ? "opacity-50 cursor-wait" : ""}`}
-                >
+                <button onClick={() => fetchRealDatabaseLogs(false)} className="bg-white hover:bg-slate-200 transition text-black text-xs font-bold font-mono py-2 px-5 rounded-lg uppercase flex items-center justify-center gap-2 cursor-pointer h-9">
                   <RefreshCw className={`w-3.5 h-3.5 ${isFetchingRealDb ? "animate-spin" : ""}`} />
-                  {isFetchingRealDb ? "MEMUAT..." : "REFRESH DATA"}
+                  REFRESH DATA
                 </button>
               </div>
 
@@ -6525,9 +6479,9 @@ if (\$_SERVER['REQUEST_METHOD'] === 'POST') {
                           onClick={async () => {
                             const testUrl = resolveLocalApiUrl(config.localDbApiUrl || "http://localhost:8000/api.php");
                             showToastNotification("🔧 Menguji hubungan ke PostgreSQL...");
-                            setDbTestResult({ status: "loading", message: `Menghubungi endpoint PostgreSQL pada: ${testUrl}...`, details: "Mengirimkan HTTP GET request ke web server PHP lokal Anda." });
+                            setDbTestResult({ status: "loading", message: `Menghubungi endpoint PostgreSQL...`, details: "Mengirimkan HTTP GET request ke server PHP/Express Proxy." });
                             try {
-                              const res = await fetch(testUrl, { method: "GET" });
+                              const res = await fetchLocalDbWithProxy(config.localDbApiUrl || "http://localhost:8000/api.php", "", { method: "GET" });
                               if (res.ok) {
                                 const rawText = await res.text();
                                 let parsed;
@@ -6562,7 +6516,7 @@ if (\$_SERVER['REQUEST_METHOD'] === 'POST') {
                               setDbTestResult({
                                 status: "error",
                                 message: "🔴 TIDAK DAPAT MENGHUBUNGI API DATABASE!",
-                                details: `Link tujuan (${testUrl}) tidak merespon atau memicu Error CORS/Network.\nKesalahan detail: ${e instanceof Error ? e.message : String(e)}`,
+                                details: `Link tujuan (${testUrl} & /api/local-db) tidak merespon.\nKesalahan detail: ${e instanceof Error ? e.message : String(e)}`,
                               });
                               showToastNotification("🔴 KONEKSI DATABASE GAGAL!");
                               setStreamLogs((prev) => {
@@ -6681,135 +6635,52 @@ header("Content-Type: application/json; charset=UTF-8");
               </div>
             </div>
 
-            {/* Filter Log panel with CSV exporter & Date Presets */}
-            <div className="bg-gradient-to-b from-[#0b1424] to-bg p-5 rounded-2xl border border-white/10 space-y-4 shadow-lg">
-              {/* Quick Period Presets */}
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/5 pb-3">
-                <div className="flex items-center gap-2">
-                  <span className="text-[11px] font-mono font-bold text-slate-400 uppercase tracking-wider">⚡ PRESET RENTANG WAKTU:</span>
-                  <div className="flex flex-wrap gap-1.5">
-                    <button
-                      onClick={() => {
-                        const today = format(new Date(), "yyyy-MM-dd");
-                        setDbStartDate(today);
-                        setDbEndDate(today);
-                        fetchRealDatabaseLogs(false, today, today, dbSearchTerm);
-                      }}
-                      className="px-2.5 py-1 text-[11px] font-mono font-bold rounded-md bg-white/5 hover:bg-[#00f0ff]/15 hover:text-[#00f0ff] border border-white/10 text-slate-300 transition"
-                    >
-                      Hari Ini
-                    </button>
-                    <button
-                      onClick={() => {
-                        const d = new Date();
-                        d.setDate(d.getDate() - 3);
-                        const s = format(d, "yyyy-MM-dd");
-                        const e = format(new Date(), "yyyy-MM-dd");
-                        setDbStartDate(s);
-                        setDbEndDate(e);
-                        fetchRealDatabaseLogs(false, s, e, dbSearchTerm);
-                      }}
-                      className="px-2.5 py-1 text-[11px] font-mono font-bold rounded-md bg-white/5 hover:bg-[#00f0ff]/15 hover:text-[#00f0ff] border border-white/10 text-slate-300 transition"
-                    >
-                      3 Hari
-                    </button>
-                    <button
-                      onClick={() => {
-                        const d = new Date();
-                        d.setDate(d.getDate() - 7);
-                        const s = format(d, "yyyy-MM-dd");
-                        const e = format(new Date(), "yyyy-MM-dd");
-                        setDbStartDate(s);
-                        setDbEndDate(e);
-                        fetchRealDatabaseLogs(false, s, e, dbSearchTerm);
-                      }}
-                      className="px-2.5 py-1 text-[11px] font-mono font-bold rounded-md bg-white/5 hover:bg-[#00f0ff]/15 hover:text-[#00f0ff] border border-white/10 text-slate-300 transition"
-                    >
-                      7 Hari
-                    </button>
-                    <button
-                      onClick={() => {
-                        const d = new Date();
-                        d.setDate(d.getDate() - 30);
-                        const s = format(d, "yyyy-MM-dd");
-                        const e = format(new Date(), "yyyy-MM-dd");
-                        setDbStartDate(s);
-                        setDbEndDate(e);
-                        fetchRealDatabaseLogs(false, s, e, dbSearchTerm);
-                      }}
-                      className="px-2.5 py-1 text-[11px] font-mono font-bold rounded-md bg-white/5 hover:bg-[#00f0ff]/15 hover:text-[#00f0ff] border border-white/10 text-slate-300 transition"
-                    >
-                      30 Hari Terakhir
-                    </button>
-                    <button
-                      onClick={() => {
-                        setDbStartDate("");
-                        setDbEndDate("");
-                        fetchRealDatabaseLogs(false, "", "", dbSearchTerm);
-                      }}
-                      className="px-2.5 py-1 text-[11px] font-mono font-bold rounded-md bg-[#00f0ff]/10 hover:bg-[#00f0ff]/25 border border-[#00f0ff]/30 text-[#00f0ff] transition"
-                    >
-                      Semua Data (Database)
-                    </button>
-                  </div>
+            {/* Filter Log panel with CSV exporter */}
+            <div className="bg-gradient-to-b from-[#0b1424] to-bg p-5 rounded-2xl border border-white/10 flex flex-wrap gap-5 items-end justify-between shadow-lg">
+              <div className="flex flex-wrap gap-5 items-end">
+                <div>
+                  <span className="text-xs md:text-xs uppercase font-bold tracking-wider text-[#00f0ff] mb-2 block font-mono">📅 Start Log Period</span>
+                  <input
+                    type="date"
+                    value={dbStartDate}
+                    onChange={(e) => setDbStartDate(e.target.value)}
+                    className="bg-[#050a12] border border-[#00f0ff]/25 text-white text-xs md:text-sm font-mono py-2.5 px-3.5 rounded-lg outline-none focus:border-[#00f0ff] transition focus:ring-1 focus:ring-[#00f0ff]/30"
+                  />
                 </div>
-                <div className="text-[11px] font-mono text-slate-400">
-                  Total Tersaji: <strong className="text-emerald-400">{filteredLogs.length} Baris</strong>
+                <div>
+                  <span className="text-xs md:text-xs uppercase font-bold tracking-wider text-[#00f0ff] mb-2 block font-mono">📅 End Log Period</span>
+                  <input
+                    type="date"
+                    value={dbEndDate}
+                    onChange={(e) => setDbEndDate(e.target.value)}
+                    className="bg-[#050a12] border border-[#00f0ff]/25 text-white text-xs md:text-sm font-mono py-2.5 px-3.5 rounded-lg outline-none focus:border-[#00f0ff] transition focus:ring-1 focus:ring-[#00f0ff]/30"
+                  />
+                </div>
+                <div>
+                  <span className="text-xs md:text-xs uppercase font-bold tracking-wider text-[#00f0ff] mb-2 block font-mono">🔍 Search Metrics</span>
+                  <input
+                    type="text"
+                    placeholder="Search temp, wind..."
+                    value={dbSearchTerm}
+                    onChange={(e) => setDbSearchTerm(e.target.value)}
+                    className="bg-[#050a12] border border-[#00f0ff]/25 text-white text-xs md:text-sm font-mono py-2.5 px-4 rounded-lg outline-none focus:border-[#00f0ff] transition placeholder:text-slate-500 focus:ring-1 focus:ring-[#00f0ff]/30 min-w-[210px]"
+                  />
                 </div>
               </div>
 
-              {/* Main Inputs */}
-              <div className="flex flex-wrap gap-5 items-end justify-between">
-                <div className="flex flex-wrap gap-5 items-end">
-                  <div>
-                    <span className="text-xs uppercase font-bold tracking-wider text-[#00f0ff] mb-2 block font-mono">📅 Start Log Period</span>
-                    <input
-                      type="date"
-                      value={dbStartDate}
-                      onChange={(e) => setDbStartDate(e.target.value)}
-                      className="bg-[#050a12] border border-[#00f0ff]/25 text-white text-xs md:text-sm font-mono py-2.5 px-3.5 rounded-lg outline-none focus:border-[#00f0ff] transition focus:ring-1 focus:ring-[#00f0ff]/30"
-                    />
-                  </div>
-                  <div>
-                    <span className="text-xs uppercase font-bold tracking-wider text-[#00f0ff] mb-2 block font-mono">📅 End Log Period</span>
-                    <input
-                      type="date"
-                      value={dbEndDate}
-                      onChange={(e) => setDbEndDate(e.target.value)}
-                      className="bg-[#050a12] border border-[#00f0ff]/25 text-white text-xs md:text-sm font-mono py-2.5 px-3.5 rounded-lg outline-none focus:border-[#00f0ff] transition focus:ring-1 focus:ring-[#00f0ff]/30"
-                    />
-                  </div>
-                  <div>
-                    <span className="text-xs uppercase font-bold tracking-wider text-[#00f0ff] mb-2 block font-mono">🔍 Search Metrics</span>
-                    <input
-                      type="text"
-                      placeholder="Cari temp, wind, press..."
-                      value={dbSearchTerm}
-                      onChange={(e) => setDbSearchTerm(e.target.value)}
-                      className="bg-[#050a12] border border-[#00f0ff]/25 text-white text-xs md:text-sm font-mono py-2.5 px-4 rounded-lg outline-none focus:border-[#00f0ff] transition placeholder:text-slate-500 focus:ring-1 focus:ring-[#00f0ff]/30 min-w-[210px]"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex gap-3">
-                  <button
-                    onClick={() => fetchRealDatabaseLogs(false, dbStartDate, dbEndDate, dbSearchTerm)}
-                    disabled={isFetchingRealDb}
-                    className={`bg-[#00f0ff] hover:bg-[#00d0f0] transition text-[#050a12] text-xs md:text-sm font-bold font-mono py-2.5 px-6 rounded-lg uppercase cursor-pointer shadow-[0_0_15px_rgba(0,240,255,0.25)] flex items-center gap-2 ${
-                      isFetchingRealDb ? "opacity-60 cursor-wait" : ""
-                    }`}
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isFetchingRealDb ? "animate-spin" : ""}`} />
-                    {isFetchingRealDb ? "MEMUAT..." : "Apply Filter (Query DB)"}
-                  </button>
-                  <button
-                    onClick={exportLogsToCSV}
-                    className="bg-emerald-500 hover:bg-emerald-600 transition text-[#050a12] text-xs md:text-sm font-bold font-mono py-2.5 px-6 rounded-lg uppercase cursor-pointer text-slate-950 font-bold shadow-[0_0_15px_rgba(16,185,129,0.25)] flex items-center gap-2"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    Export CSV File
-                  </button>
-                </div>
+              <div className="flex gap-3">
+                <button
+                  onClick={() => fetchRealDatabaseLogs(false)}
+                  className="bg-[#00f0ff] hover:bg-[#00d0f0] transition text-[#050a12] text-xs md:text-sm font-bold font-mono py-2.5 px-6 rounded-lg uppercase cursor-pointer shadow-[0_0_15px_rgba(0,240,255,0.25)]"
+                >
+                  Apply Filter
+                </button>
+                <button
+                  onClick={exportLogsToCSV}
+                  className="bg-emerald-500 hover:bg-emerald-600 transition text-[#050a12] text-xs md:text-sm font-bold font-mono py-2.5 px-6 rounded-lg uppercase cursor-pointer text-slate-950 font-bold shadow-[0_0_15px_rgba(16,185,129,0.25)]"
+                >
+                  Export CSV File
+                </button>
               </div>
             </div>
 
@@ -8023,7 +7894,7 @@ header("Content-Type: application/json; charset=UTF-8");
                             ? "bg-indigo-500/15 text-indigo-400 border-indigo-500/30"
                             : bmkgSource === "cache"
                             ? "bg-blue-500/15 text-blue-400 border-blue-500/30"
-                            : bmkgSource === "stale-cache"
+                            : bmkgSource === "stale-cache" || bmkgSource === "simulasi maritim"
                             ? "bg-amber-500/15 text-amber-400 border-amber-500/30"
                             : "bg-slate-500/15 text-slate-400 border-slate-500/30"
                         }`}
@@ -8096,21 +7967,24 @@ header("Content-Type: application/json; charset=UTF-8");
                   <label className="text-[10px] uppercase font-mono font-bold text-slate-400 tracking-wider block">⚓ Port / Location Select</label>
                   {(() => {
                     const normalizedActiveSlug = (config.bmkgPortSlug || "pelabuhan_ciwandan").replace(/-/g, "_");
-                    const isPresetPort = BMKG_PORTS_LIST.some((p) => p.slug === normalizedActiveSlug);
+                    const isPresetPort = !isCustomBmkgPort && BMKG_PORTS_LIST.some((p) => p.slug === normalizedActiveSlug);
                     return (
                       <select
                         value={isPresetPort ? normalizedActiveSlug : "custom"}
                         onChange={(e) => {
                           const val = e.target.value;
                           if (val === "custom") {
+                            setIsCustomBmkgPort(true);
+                            const currentSlugNormalized = (config.bmkgPortSlug || "pelabuhan_ciwandan").replace(/-/g, "_");
+                            const stillPreset = BMKG_PORTS_LIST.some((p) => p.slug === currentSlugNormalized);
                             const newCfg = {
                               ...config,
-                              bmkgPortSlug: config.bmkgPortSlug || "pelabuhan_ciwandan",
-                              bmkgPortLabel: config.stationName || config.bmkgPortLabel || "Pelabuhan Ciwandan",
+                              bmkgPortSlug: stillPreset ? "pelabuhan_custom" : config.bmkgPortSlug,
+                              bmkgPortLabel: stillPreset ? "Pelabuhan Custom" : config.bmkgPortLabel || config.stationName || "Pelabuhan Custom",
                             };
-                            setConfig(newCfg);
-                            localStorage.setItem("aws_config", JSON.stringify(newCfg));
+                            persistBmkgPortConfig(newCfg);
                           } else {
+                            setIsCustomBmkgPort(false);
                             const selectedObj = BMKG_PORTS_LIST.find((item) => item.slug === val);
                             if (selectedObj) {
                               const newCfg = {
@@ -8119,16 +7993,15 @@ header("Content-Type: application/json; charset=UTF-8");
                                 bmkgPortSlug: selectedObj.slug,
                                 bmkgPortLabel: selectedObj.label,
                               };
-                              setConfig(newCfg);
-                              localStorage.setItem("aws_config", JSON.stringify(newCfg));
+                              persistBmkgPortConfig(newCfg);
 
-                              // Update the historical database logs to reflect this port profile immediately
-                              const newHistory = generateInitialLogs(45, newCfg.dbStorageInterval || 10, selectedObj.slug);
-                              setHistory(newHistory);
-                              localStorage.setItem("aws_history_logs", JSON.stringify(newHistory));
+                              if (!isDbConnected && config.transport === "OFF") {
+                                const newHistory = generateInitialLogs(45, newCfg.dbStorageInterval || 10, selectedObj.slug);
+                                setHistory(newHistory);
+                                localStorage.setItem("aws_history_logs", JSON.stringify(newHistory));
+                              }
 
                               showToastNotification(`Lokasi diubah: ${selectedObj.label}`);
-                              fetchBmkgLive(selectedObj.slug, true);
                             }
                           }
                         }}
@@ -8168,12 +8041,13 @@ header("Content-Type: application/json; charset=UTF-8");
                       { slug: "pelabuhan_p_tidung", label: "P. Tidung" },
                     ].map((item) => {
                       const activeSlugNormalized = (config.bmkgPortSlug || "pelabuhan_ciwandan").replace(/-/g, "_");
-                      const isSelected = activeSlugNormalized === item.slug;
+                      const isSelected = !isCustomBmkgPort && activeSlugNormalized === item.slug;
                       return (
                         <button
                           key={item.slug}
                           type="button"
                           onClick={() => {
+                            setIsCustomBmkgPort(false);
                             const fullLabels: Record<string, string> = {
                               pelabuhan_ciwandan: "Pelabuhan Ciwandan",
                               pelabuhan_bojonegara: "Pelabuhan Bojonegara",
@@ -8191,16 +8065,15 @@ header("Content-Type: application/json; charset=UTF-8");
                               bmkgPortSlug: item.slug,
                               bmkgPortLabel: fullLabel,
                             };
-                            setConfig(newCfg);
-                            localStorage.setItem("aws_config", JSON.stringify(newCfg));
+                            persistBmkgPortConfig(newCfg);
 
-                            // Update the historical database logs to reflect this port profile immediately
-                            const newHistory = generateInitialLogs(45, newCfg.dbStorageInterval || 10, item.slug);
-                            setHistory(newHistory);
-                            localStorage.setItem("aws_history_logs", JSON.stringify(newHistory));
+                            if (!isDbConnected && config.transport === "OFF") {
+                              const newHistory = generateInitialLogs(45, newCfg.dbStorageInterval || 10, item.slug);
+                              setHistory(newHistory);
+                              localStorage.setItem("aws_history_logs", JSON.stringify(newHistory));
+                            }
 
                             showToastNotification(`Lokasi diubah: ${fullLabel}`);
-                            fetchBmkgLive(item.slug, true);
                           }}
                           className={`px-3 py-1.5 text-[10px] font-mono tracking-tight font-extrabold rounded-lg whitespace-nowrap border shrink-0 transition-all cursor-pointer ${
                             isSelected ? "bg-emerald-500/10 border-emerald-400 text-emerald-400 font-black shadow-[0_0_8px_rgba(16,185,129,0.25)]" : "bg-[#03070f] border-white/5 text-slate-400 hover:text-white hover:border-white/10"
@@ -8217,22 +8090,21 @@ header("Content-Type: application/json; charset=UTF-8");
               {/* Inline editable Custom Name and Slug inputs if Custom selected */}
               {(() => {
                 const activeSlugNormalized = (config.bmkgPortSlug || "pelabuhan_ciwandan").replace(/-/g, "_");
-                const isPreset = BMKG_PORTS_LIST.some((p) => p.slug === activeSlugNormalized);
+                const isPreset = !isCustomBmkgPort && BMKG_PORTS_LIST.some((p) => p.slug === activeSlugNormalized);
                 if (isPreset) return null;
 
                 return (
-                  <div className="grid grid-cols-2 gap-4 p-4 bg-[#03070f] border border-white/5 rounded-2xl animate-fade-in">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-4 bg-[#03070f] border border-white/5 rounded-2xl animate-fade-in">
                     <div>
                       <span className="text-[10px] text-slate-500 font-mono uppercase font-bold block mb-1">Custom Slug</span>
                       <input
                         type="text"
                         value={config.bmkgPortSlug || ""}
-                        placeholder="pelabuhan-custom"
+                        placeholder="pelabuhan_ciwandan"
                         onChange={(e) => {
                           const val = e.target.value.toLowerCase().replace(/[^a-z0-9\-_]/g, "");
                           const newCfg = { ...config, bmkgPortSlug: val };
-                          setConfig(newCfg);
-                          localStorage.setItem("aws_config", JSON.stringify(newCfg));
+                          persistBmkgPortConfig(newCfg);
                         }}
                         className="w-full bg-[#050a12] border border-white/10 font-mono text-xs p-2 rounded-xl outline-none focus:border-[#10b981]"
                       />
@@ -8241,12 +8113,11 @@ header("Content-Type: application/json; charset=UTF-8");
                       <span className="text-[10px] text-slate-500 font-mono uppercase font-bold block mb-1">Custom Name (Display)</span>
                       <input
                         type="text"
-                        value={config.stationName || ""}
+                        value={config.bmkgPortLabel || config.stationName || ""}
                         placeholder="Pelabuhan Custom"
                         onChange={(e) => {
                           const newCfg = { ...config, stationName: e.target.value, bmkgPortLabel: e.target.value };
-                          setConfig(newCfg);
-                          localStorage.setItem("aws_config", JSON.stringify(newCfg));
+                          persistBmkgPortConfig(newCfg);
                         }}
                         className="w-full bg-[#050a12] border border-white/10 font-sans text-xs p-2 rounded-xl outline-none focus:border-[#10b981]"
                       />
@@ -9093,25 +8964,13 @@ header("Content-Type: application/json; charset=UTF-8");
                   <p className="text-[10px] font-mono text-[#00f0ff] uppercase tracking-widest mt-0.5">AUTOMATIC WEATHER STATION (AWS)</p>
                 </div>
               </div>
-              <div className="flex items-center gap-2.5">
-                <button
-                  onClick={handleDownloadManualBook}
-                  className="bg-gradient-to-r from-[#00f0ff] to-cyan-400 hover:from-cyan-300 hover:to-emerald-400 text-slate-950 font-black px-4 py-2 rounded-xl text-xs flex items-center gap-2 shadow-[0_0_20px_rgba(0,240,255,0.3)] transition-all cursor-pointer font-sans"
-                  title="Unduh Manual Book Lengkap (.html / siap cetak ke PDF)"
-                >
-                  <Download className="w-4 h-4" />
-                  <span className="hidden sm:inline font-extrabold uppercase tracking-wider">DOWNLOAD MANUAL BOOK</span>
-                  <span className="sm:hidden font-extrabold">DOWNLOAD</span>
-                </button>
-
-                <button
-                  onClick={() => setIsManualModalOpen(false)}
-                  className="p-1.5 rounded-lg border border-white/10 hover:border-red-500/40 text-slate-400 hover:text-red-400 hover:bg-red-500/10 transition-all cursor-pointer flex items-center justify-center"
-                  title="Tutup Manual Book"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
+              <button
+                onClick={() => setIsManualModalOpen(false)}
+                className="p-1.5 rounded-lg border border-white/10 hover:border-red-500/40 text-slate-400 hover:text-red-400 hover:bg-red-500/10 transition-all cursor-pointer flex items-center justify-center"
+                title="Tutup Manual Book"
+              >
+                <X className="w-5 h-5" />
+              </button>
             </div>
 
             {/* Modal Body */}
@@ -9179,31 +9038,6 @@ header("Content-Type: application/json; charset=UTF-8");
                   <span className="font-mono text-[9px] bg-white/5 px-1.5 py-0.5 rounded text-slate-400">06</span>
                   <span>Troubleshooting & Alarm</span>
                 </button>
-
-                {/* Download Manual Book Action Card */}
-                <div className="p-3 bg-gradient-to-br from-[#00f0ff]/15 via-blue-900/20 to-slate-950 rounded-xl border border-[#00f0ff]/30 space-y-2 mt-2">
-                  <div className="flex items-center gap-1.5 text-white font-bold text-xs">
-                    <Download className="w-3.5 h-3.5 text-[#00f0ff]" />
-                    <span className="text-[11px] uppercase tracking-wider">UNDUH MANUAL</span>
-                  </div>
-                  <p className="text-[9px] text-slate-400 leading-tight">
-                    Simpan dokumen resmi 6 bab lengkap untuk dibaca offline atau dicetak ke PDF.
-                  </p>
-                  <button
-                    onClick={handleDownloadManualBook}
-                    className="w-full bg-[#00f0ff] hover:bg-cyan-300 text-slate-950 text-[10px] font-black py-2 px-2.5 rounded-lg flex items-center justify-center gap-1.5 transition-all shadow-[0_0_12px_rgba(0,240,255,0.25)] cursor-pointer uppercase tracking-wider"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>DOWNLOAD MANUAL</span>
-                  </button>
-                  <button
-                    onClick={handlePrintManualBook}
-                    className="w-full bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border border-white/10 text-[9px] font-bold py-1.5 px-2 rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer"
-                  >
-                    <Printer className="w-3 h-3 text-emerald-400" />
-                    <span>CETAK / PRINT PDF</span>
-                  </button>
-                </div>
 
                 {/* Integration status badge */}
                 <div className="mt-auto pt-4 border-t border-white/5 flex flex-col gap-2">
@@ -10394,30 +10228,9 @@ header("Content-Type: application/json; charset=UTF-8");
             {/* Modal Footer */}
             <div className="bg-slate-950 px-6 py-4 border-t border-white/10 flex flex-col sm:flex-row justify-between items-center gap-3 shrink-0 text-slate-400 text-xs font-mono">
               <span>SISTEM DOKUMENTASI AWS RESMI (ID: AWS_DOC_PRO_V3)</span>
-              <div className="flex items-center gap-2.5 flex-wrap">
-                <button
-                  onClick={handleDownloadManualBook}
-                  className="bg-white/10 hover:bg-white/20 text-[#00f0ff] border border-[#00f0ff]/40 font-bold px-4 py-2 rounded-xl transition-all cursor-pointer flex items-center gap-2 text-xs font-sans"
-                  title="Unduh file manual book lengkap ke komputer"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>UNDUH MANUAL BOOK (.HTML)</span>
-                </button>
-                <button
-                  onClick={handlePrintManualBook}
-                  className="bg-white/10 hover:bg-white/20 text-emerald-400 border border-emerald-500/40 font-bold px-4 py-2 rounded-xl transition-all cursor-pointer flex items-center gap-2 text-xs font-sans"
-                  title="Cetak atau Simpan sebagai PDF"
-                >
-                  <Printer className="w-4 h-4" />
-                  <span>CETAK / SIMPAN PDF</span>
-                </button>
-                <button
-                  onClick={() => setIsManualModalOpen(false)}
-                  className="bg-[#00f0ff] hover:bg-[#00d0e0] text-black font-bold px-5 py-2 rounded-xl transition-all cursor-pointer shadow-[0_0_15px_rgba(0,240,255,0.3)] text-xs font-sans"
-                >
-                  TUTUP BUKU MANUAL
-                </button>
-              </div>
+              <button onClick={() => setIsManualModalOpen(false)} className="bg-[#00f0ff] hover:bg-[#00d0e0] text-black font-bold px-6 py-2 rounded-xl transition-all cursor-pointer shadow-[0_0_15px_rgba(0,240,255,0.3)] text-xs font-sans">
+                TUTUP BUKU MANUAL
+              </button>
             </div>
           </div>
         </div>
