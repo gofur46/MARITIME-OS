@@ -808,8 +808,11 @@ app.get("/api/aws-config", (req, res) => {
       
       // If the Moxa daemon requests its configuration
       if (req.query.get_moxa_config === '1') {
+        const transportMode = parsed.transport || 'MOXA_TCP';
         return res.json({
-          moxa_ip: parsed.serialcom || '172.16.4.48',
+          transport: transportMode,
+          tcp_mode: transportMode === 'TCP' ? 'SERVER' : 'CLIENT',
+          moxa_ip: parsed.serialcom || (transportMode === 'TCP' ? '0.0.0.0' : '172.16.4.48'),
           moxa_port: parseInt(parsed.baudrate) || 5001,
           db_storage_interval: parsed.dbStorageInterval !== undefined ? parseInt(parsed.dbStorageInterval) : 10,
           db_storage_mode: parsed.dbStorageMode || 'AVG'
@@ -822,6 +825,8 @@ app.get("/api/aws-config", (req, res) => {
     // Fallback defaults if file doesn't exist
     if (req.query.get_moxa_config === '1') {
       return res.json({
+        transport: 'MOXA_TCP',
+        tcp_mode: 'CLIENT',
         moxa_ip: '172.16.4.48',
         moxa_port: 5001,
         db_storage_interval: 10,
@@ -883,18 +888,22 @@ app.post("/api/aws-config", (req, res) => {
       // Reload simulation/history properties to reflect changed settings
       startServerSimulation();
       
-      // Forward the updated IP/Port to the daemon's /save-config endpoint
-      const daemonIp = configData.serialcom;
-      const daemonPort = configData.baudrate;
+      // Forward the updated transport/IP/Port to the daemon's /save-config endpoint
+      const daemonTransport = configData.transport || "MOXA_TCP";
+      const daemonTcpMode = daemonTransport === "TCP" ? "SERVER" : "CLIENT";
+      const daemonIp = configData.serialcom || (daemonTcpMode === "SERVER" ? "0.0.0.0" : "");
+      const daemonPort = parseInt(configData.baudrate, 10) || 5001;
       const daemonUrl = configData.moxaDaemonUrl || "http://localhost:8080";
-      if (daemonIp && daemonPort) {
-        console.log(`[Proxy] Forwarding updated config to Moxa Daemon (${daemonUrl}): ${daemonIp}:${daemonPort}`);
+      if ((daemonTcpMode === "SERVER" || daemonIp) && daemonPort >= 1 && daemonPort <= 65535) {
+        console.log(`[Proxy] Forwarding updated config to Daemon (${daemonUrl}): mode=${daemonTcpMode} ${daemonIp}:${daemonPort}`);
         fetch(`${daemonUrl}/save-config`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ 
+            transport: daemonTransport,
+            tcp_mode: daemonTcpMode,
             ip: daemonIp, 
-            port: parseInt(daemonPort) || 4001,
+            port: daemonPort,
             db_storage_interval: configData.dbStorageInterval !== undefined ? parseInt(configData.dbStorageInterval) : 10,
             db_storage_mode: configData.dbStorageMode || 'AVG'
           })

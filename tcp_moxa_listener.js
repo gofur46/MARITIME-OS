@@ -47,15 +47,20 @@ console.log(`Target API URL      : ${API_URL}`);
 console.log(`Socket.IO Server URL: http://localhost:${WEB_IO_PORT}`);
 console.log(`==================================================================\n`);
 
+let TCP_MODE = (process.env.TCP_MODE || 'CLIENT').toUpperCase() === 'SERVER' ? 'SERVER' : 'CLIENT'; // 'CLIENT' = dial Moxa, 'SERVER' = listen direct Data Logger
 let client = null;
+let tcpServer = null;
+let activeLoggerSockets = new Set();
 let reconnectTimer = null;
 let connectTimeoutTimer = null;
 let isFetchingConfig = false;
 let isTcpConnecting = false;
+let activeListenPort = null;
 let dataBuffer = ''; // Penyangga byte stream
 let currentReconnectInterval = RECONNECT_INTERVAL;
 let lastStatus = {
     connected: false,
+    mode: TCP_MODE,
     moxa_ip: MOXA_IP,
     moxa_port: MOXA_PORT,
     state: 'DISCONNECTED',
@@ -115,10 +120,11 @@ function makeRequest(targetUrl, options, callback, bodyData = null) {
 }
 
 // Menyiarkan status terbaru ke seluruh klien Socket.IO & mengabari api.php
-function broadcastStatus(connected, stateLabel, errorMsg = '') {
+function broadcastStatus(connected, stateLabel, errorMsg = '', sourceHost = null) {
     lastStatus = {
         connected: connected,
-        moxa_ip: MOXA_IP,
+        mode: TCP_MODE,
+        moxa_ip: sourceHost || (TCP_MODE === 'SERVER' ? '0.0.0.0' : MOXA_IP),
         moxa_port: MOXA_PORT,
         state: stateLabel,
         last_seen: new Date().toLocaleTimeString('id-ID'),
@@ -193,10 +199,11 @@ function syncConfigAndConnect() {
     // kita gunakan nilai tersebut pada boot pertama, namun setelah itu izinkan konfigurasi dari UI / Database mengambil alih.
     if (process.argv[3] && process.argv[4] && !hasInitializedFromArgs) {
         MOXA_IP = process.argv[3];
-        MOXA_PORT = parseInt(process.argv[4]) || 4001;
+        const parsedPort = parseInt(process.argv[4], 10);
+        MOXA_PORT = parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 5001;
         console.log(`[${new Date().toISOString()}] 🚀 [STATIC OVERRIDE]: Menggunakan IP Moxa awal dari parameter BAT: ${MOXA_IP} | Port Moxa: ${MOXA_PORT}`);
         hasInitializedFromArgs = true;
-        connectToMoxa();
+        startActiveTransport();
         return;
     }
 
@@ -222,7 +229,7 @@ function syncConfigAndConnect() {
                     const config = JSON.parse(body);
                     applySyncedConfig(config, "Express Server");
                     isFetchingConfig = false;
-                    connectToMoxa();
+                    startActiveTransport();
                 } else {
                     fetchConfigFromPhp();
                 }
@@ -241,9 +248,9 @@ function syncConfigAndConnect() {
             path: moxaConfigPath,
             method: 'GET',
             onError: (err) => {
-                console.warn(`[${new Date().toISOString()}] ⚠️ Server PHP API Offline. Menggunakan IP: ${MOXA_IP} | Port: ${MOXA_PORT}`);
+                console.warn(`[${new Date().toISOString()}] ⚠️ Server PHP API Offline. Menggunakan Mode: ${TCP_MODE} | IP: ${MOXA_IP} | Port: ${MOXA_PORT}`);
                 isFetchingConfig = false;
-                connectToMoxa();
+                startActiveTransport();
             }
         }, (res) => {
             let body = '';
@@ -254,24 +261,36 @@ function syncConfigAndConnect() {
                         const config = JSON.parse(body);
                         applySyncedConfig(config, "PHP API");
                     } else {
-                        console.log(`[${new Date().toISOString()}] ⚠️ Respon API tidak valid, menggunakan IP: ${MOXA_IP} | Port: ${MOXA_PORT}`);
+                        console.log(`[${new Date().toISOString()}] ⚠️ Respon API tidak valid, menggunakan Mode: ${TCP_MODE} | IP: ${MOXA_IP} | Port: ${MOXA_PORT}`);
                     }
                 } catch (err) {
-                    console.log(`[${new Date().toISOString()}] ⚠️ Gagal mengurai respon api.php, menggunakan IP: ${MOXA_IP} | Port: ${MOXA_PORT}`);
+                    console.log(`[${new Date().toISOString()}] ⚠️ Gagal mengurai respon api.php, menggunakan Mode: ${TCP_MODE} | IP: ${MOXA_IP} | Port: ${MOXA_PORT}`);
                 }
                 isFetchingConfig = false;
-                connectToMoxa();
+                startActiveTransport();
             });
         });
     }
 
     function applySyncedConfig(config, sourceName) {
         if (config) {
+            if (config.tcp_mode === 'SERVER' || config.transport === 'TCP') {
+                TCP_MODE = 'SERVER';
+                console.log(`[${new Date().toISOString()}] ⚙️ [CONFIG SYNC - ${sourceName}]: Mode = TCP SERVER (Direct Data Logger)`);
+            } else if (config.tcp_mode === 'CLIENT' || config.transport === 'MOXA_TCP') {
+                TCP_MODE = 'CLIENT';
+                console.log(`[${new Date().toISOString()}] ⚙️ [CONFIG SYNC - ${sourceName}]: Mode = TCP CLIENT (Dial Moxa Gateway)`);
+            }
             if (config.moxa_ip) {
                 MOXA_IP = config.moxa_ip;
-                MOXA_PORT = parseInt(config.moxa_port) || 4001;
-                console.log(`[${new Date().toISOString()}] ⚙️ [CONFIG SYNC - ${sourceName}]: IP Moxa : ${MOXA_IP} | Port Moxa : ${MOXA_PORT}`);
             }
+            if (config.moxa_port !== undefined) {
+                const parsedPort = parseInt(config.moxa_port, 10);
+                if (parsedPort >= 1 && parsedPort <= 65535) {
+                    MOXA_PORT = parsedPort;
+                }
+            }
+            console.log(`[${new Date().toISOString()}] ⚙️ [CONFIG SYNC - ${sourceName}]: Host/IP : ${MOXA_IP} | Port : ${MOXA_PORT}`);
             if (config.db_storage_interval !== undefined) {
                 dbStorageInterval = parseInt(config.db_storage_interval);
                 console.log(`[${new Date().toISOString()}] ⚙️ [CONFIG SYNC - ${sourceName}]: DB Storage Interval : ${dbStorageInterval} Menit`);
@@ -284,7 +303,112 @@ function syncConfigAndConnect() {
     }
 }
 
+function stopMoxaClient() {
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+    if (connectTimeoutTimer) {
+        clearTimeout(connectTimeoutTimer);
+        connectTimeoutTimer = null;
+    }
+    isTcpConnecting = false;
+    if (client) {
+        try {
+            client.removeAllListeners();
+            client.destroy();
+        } catch (e) {}
+        client = null;
+    }
+}
+
+function stopTcpServer() {
+    for (const sock of activeLoggerSockets) {
+        try { sock.destroy(); } catch (e) {}
+    }
+    activeLoggerSockets.clear();
+    if (tcpServer) {
+        try { tcpServer.close(); } catch (e) {}
+        tcpServer = null;
+        activeListenPort = null;
+    }
+}
+
+function startActiveTransport() {
+    if (TCP_MODE === 'SERVER') {
+        stopMoxaClient();
+        startTcpServer();
+    } else {
+        stopTcpServer();
+        connectToMoxa();
+    }
+}
+
+function startTcpServer() {
+    const listenPort = MOXA_PORT >= 1 && MOXA_PORT <= 65535 ? MOXA_PORT : 5001;
+    if (tcpServer && activeListenPort === listenPort) {
+        return;
+    }
+    stopTcpServer();
+
+    tcpServer = net.createServer((socket) => {
+        const senderIp = (socket.remoteAddress || 'unknown').replace(/^::ffff:/, '');
+        const sender = `${senderIp}:${socket.remotePort}`;
+        let socketBuffer = '';
+
+        activeLoggerSockets.add(socket);
+        socket.setKeepAlive(true, 10000);
+        console.log(`[${new Date().toISOString()}] 🟢 [LOGGER CONNECTED] Koneksi masuk dari Data Logger ${sender}`);
+        broadcastStatus(true, 'CONNECTED', '', senderIp);
+
+        socket.on('data', (data) => {
+            socketBuffer += data.toString();
+            let boundary = socketBuffer.indexOf('\n');
+            while (boundary !== -1) {
+                const rawPayload = socketBuffer.slice(0, boundary).trim();
+                socketBuffer = socketBuffer.slice(boundary + 1);
+                boundary = socketBuffer.indexOf('\n');
+                if (rawPayload) {
+                    processRawPayload(rawPayload);
+                }
+            }
+        });
+
+        socket.on('close', () => {
+            activeLoggerSockets.delete(socket);
+            console.log(`[${new Date().toISOString()}] 🔴 [LOGGER DISCONNECTED] Koneksi Data Logger terputus: ${sender}`);
+            if (activeLoggerSockets.size === 0) {
+                broadcastStatus(false, 'LISTENING', `Menunggu data masuk dari Data Logger di port ${listenPort}...`);
+            }
+        });
+
+        socket.on('error', (err) => {
+            console.error(`[${new Date().toISOString()}] ❌ [TCP SERVER SOCKET ERROR] ${sender}: ${err.message}`);
+        });
+    });
+
+    tcpServer.on('error', (err) => {
+        if (err.code === 'EADDRINUSE') {
+            const msg = `Port ${listenPort} sedang dipakai proses lain. Hentikan proses/service ganda atau ganti port penerima di Settings.`;
+            console.error(`[${new Date().toISOString()}] ❌ [TCP SERVER ERROR] ${msg}`);
+            broadcastStatus(false, 'ERROR', msg);
+        } else {
+            console.error(`[${new Date().toISOString()}] ❌ [TCP SERVER ERROR] ${err.message}`);
+            broadcastStatus(false, 'ERROR', err.message);
+        }
+        tcpServer = null;
+        activeListenPort = null;
+    });
+
+    tcpServer.listen(listenPort, '0.0.0.0', () => {
+        activeListenPort = listenPort;
+        console.log(`[${new Date().toISOString()}] 📡 [TCP SERVER] Siap menerima data langsung dari Data Logger di 0.0.0.0:${listenPort}`);
+        broadcastStatus(false, 'LISTENING', `Menunggu koneksi Data Logger di port ${listenPort}...`);
+    });
+}
+
 function connectToMoxa() {
+    if (TCP_MODE === 'SERVER') return;
     if (isTcpConnecting) return;
     isTcpConnecting = true;
 
@@ -370,6 +494,7 @@ function connectToMoxa() {
 }
 
 function scheduleReconnect() {
+    if (TCP_MODE === 'SERVER') return;
     if (reconnectTimer) clearTimeout(reconnectTimer);
     const retrySeconds = currentReconnectInterval / 1000;
     const reconnectMsg = `Menjadwalkan koneksi ulang (reconnect) ke Moxa di IP ${MOXA_IP}:${MOXA_PORT} dalam ${retrySeconds} detik...`;
@@ -658,28 +783,39 @@ app.use(express.json());
 
 // Sinkronisasi konfigurasi lewat API POST Express (Mirip kode referensi Anda)
 app.post('/save-config', (req, res) => {
-    if (req.body && req.body.ip) {
-        MOXA_IP = req.body.ip;
-        MOXA_PORT = parseInt(req.body.port) || 4001;
+    const requestedPort = parseInt(req.body?.port, 10);
+    const requestedMode = req.body?.tcp_mode === 'SERVER' || req.body?.transport === 'TCP'
+        ? 'SERVER'
+        : (req.body?.tcp_mode === 'CLIENT' || req.body?.transport === 'MOXA_TCP' ? 'CLIENT' : TCP_MODE);
+
+    if (req.body && (requestedPort >= 1 && requestedPort <= 65535) && (requestedMode === 'SERVER' || req.body.ip)) {
+        TCP_MODE = requestedMode;
+        if (req.body.ip) {
+            MOXA_IP = req.body.ip;
+        }
+        MOXA_PORT = requestedPort;
         if (req.body.db_storage_interval !== undefined) {
             dbStorageInterval = parseInt(req.body.db_storage_interval);
         }
         if (req.body.db_storage_mode) {
             dbStorageMode = req.body.db_storage_mode;
         }
-        console.log(`[${new Date().toISOString()}] 🔄 Konfigurasi diperbarui oleh Dashboard: ${MOXA_IP}:${MOXA_PORT} | Interval: ${dbStorageInterval} Menit | Mode: ${dbStorageMode}`);
+        console.log(`[${new Date().toISOString()}] 🔄 Konfigurasi diperbarui oleh Dashboard: Mode=${TCP_MODE} | Host=${MOXA_IP}:${MOXA_PORT} | Interval: ${dbStorageInterval} Menit | Mode DB: ${dbStorageMode}`);
         hasInitializedFromArgs = true;
-        
-        if (client) {
-            try { client.destroy(); } catch (e) {}
-            client = null;
-        }
-        isTcpConnecting = false;
-        
-        syncConfigAndConnect();
-        res.json({ success: true, message: "Koneksi ke Moxa diperbarui secara instan!" });
+
+        stopMoxaClient();
+        stopTcpServer();
+        startActiveTransport();
+
+        res.json({
+            success: true,
+            mode: TCP_MODE,
+            message: TCP_MODE === 'SERVER'
+                ? `TCP Server aktif mendengarkan di port ${MOXA_PORT}!`
+                : `Koneksi Moxa Client diperbarui ke ${MOXA_IP}:${MOXA_PORT}!`
+        });
     } else {
-        res.status(400).json({ success: false, message: "IP dan Port diperlukan!" });
+        res.status(400).json({ success: false, message: "Port valid (1-65535) diperlukan (serta IP untuk mode Moxa Client)!" });
     }
 });
 

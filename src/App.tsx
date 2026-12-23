@@ -938,9 +938,9 @@ export default function App() {
   // Auto-migrate old/stale sensor mappings in localStorage to the new correct default Moxa mappings
   if (parsedConfig) {
     let changed = false;
-    // Auto-migrate transport to standard Moxa TCP/IP for instant live connection
-    if (parsedConfig.transport === "SERIAL" || parsedConfig.transport === "TCP") {
-      console.log("⚠️ Old transport detected in localStorage. Auto-migrating to MOXA_TCP.");
+    // Auto-migrate legacy SERIAL transport only (keep both MOXA_TCP and direct TCP Server modes intact)
+    if (parsedConfig.transport === "SERIAL") {
+      console.log("⚠️ Old SERIAL transport detected in localStorage. Auto-migrating to MOXA_TCP.");
       parsedConfig.transport = "MOXA_TCP";
       changed = true;
     }
@@ -1420,9 +1420,9 @@ export default function App() {
     lastDbSaveTimeRef.current = lastDbSaveTime;
   }, [lastDbSaveTime]);
 
-  // Socket.IO + Fallback PHP Polling integration with Moxa Daemon
+  // Socket.IO + Fallback PHP Polling integration with TCP/Moxa Daemon
   useEffect(() => {
-    if (config.transport !== "MOXA_TCP") {
+    if (config.transport !== "MOXA_TCP" && config.transport !== "TCP") {
       setMoxaStatus(null);
       return;
     }
@@ -1480,7 +1480,7 @@ export default function App() {
             });
 
             // Parse incoming raw string dynamically inside client browser using user's active channel mapping config!
-            parseIncomingSentenceRef.current?.(raw.data, "MOXA_TCP");
+            parseIncomingSentenceRef.current?.(raw.data, configRef.current.transport === "TCP" ? "TCP" : "MOXA_TCP");
           }
         });
 
@@ -2296,7 +2296,7 @@ export default function App() {
     }
 
     // Post newly configured Moxa IP & Port to host computer's api.php automatically
-    const moxaIp = newConfig.serialcom || "172.16.4.48";
+    const moxaIp = newConfig.serialcom || (newConfig.transport === "TCP" ? "0.0.0.0" : "172.16.4.48");
     const moxaPort = parseInt(newConfig.baudrate) || 5001;
     const directUrl = resolveLocalApiUrl(newConfig.localDbApiUrl || "http://localhost:8000/api.php");
     const moxaConfigBody = {
@@ -2359,6 +2359,8 @@ export default function App() {
             "Content-Type": "application/json",
           },
           body: JSON.stringify({
+            transport: newConfig.transport,
+            tcp_mode: newConfig.transport === "TCP" ? "SERVER" : "CLIENT",
             ip: moxaIp,
             port: moxaPort,
             db_storage_interval: newConfig.dbStorageInterval === undefined ? 10 : newConfig.dbStorageInterval,
@@ -6806,8 +6808,8 @@ header("Content-Type: application/json; charset=UTF-8");
                       >
                         <option value="OFF">OFF</option>
                         <option value="SERIAL">SERIAL COM (RS232/RS485)</option>
-                        <option value="TCP">TCP/IP SERVER CONNECTION</option>
-                        <option value="MOXA_TCP">TCP/IP GATEWAY MOXA (ROUTER)</option>
+                        <option value="TCP">TCP/IP SERVER (DATA LOGGER KIRIM LANGSUNG)</option>
+                        <option value="MOXA_TCP">TCP/IP GATEWAY MOXA (ROUTER / CLIENT)</option>
                       </select>
                     </div>
 
@@ -6870,17 +6872,21 @@ header("Content-Type: application/json; charset=UTF-8");
 
                     <div className="grid grid-cols-2 gap-3">
                       <div>
-                        <label className="text-xs md:text-xs uppercase font-bold text-teal-400 font-mono tracking-wider block mb-1.5">{config.transport === "SERIAL" ? "COM Port" : "Moxa IP / Host"}</label>
+                        <label className="text-xs md:text-xs uppercase font-bold text-teal-400 font-mono tracking-wider block mb-1.5">
+                          {config.transport === "SERIAL" ? "COM Port" : config.transport === "TCP" ? "Bind Host (Server)" : "Moxa IP / Host"}
+                        </label>
                         <input
                           type="text"
                           value={config.serialcom || ""}
-                          placeholder={config.transport === "SERIAL" ? "COM3" : "172.16.4.48"}
+                          placeholder={config.transport === "SERIAL" ? "COM3" : config.transport === "TCP" ? "0.0.0.0" : "172.16.4.48"}
                           onChange={(e) => setConfig({ ...config, serialcom: e.target.value })}
                           className="w-full bg-[#050a12] border border-white/10 font-mono text-xs md:text-sm text-center p-3 text-white rounded-lg outline-none focus:border-[#00f0ff]"
                         />
                       </div>
                       <div>
-                        <label className="text-xs md:text-xs uppercase font-bold text-teal-400 font-mono tracking-wider block mb-1.5">{config.transport === "SERIAL" ? "Baudrate" : "Socket Port"}</label>
+                        <label className="text-xs md:text-xs uppercase font-bold text-teal-400 font-mono tracking-wider block mb-1.5">
+                          {config.transport === "SERIAL" ? "Baudrate" : config.transport === "TCP" ? "Listen Port (TCP In)" : "Socket Port"}
+                        </label>
                         <input
                           type="text"
                           value={config.baudrate || ""}
@@ -6896,13 +6902,15 @@ header("Content-Type: application/json; charset=UTF-8");
                       onClick={() => handleSaveConfig(config)}
                       className="w-full mt-2.5 py-3 px-4 bg-teal-500 hover:bg-teal-600 active:scale-95 text-slate-950 font-mono text-xs font-black uppercase rounded-lg transition-all duration-200 cursor-pointer text-center flex items-center justify-center gap-2 shadow-[0_0_15px_rgba(20,184,166,0.25)]"
                     >
-                      ⚡ HUBUNGKAN & SIMPAN SETTINGAN MOXA
+                      {config.transport === "TCP" ? "⚡ AKTIFKAN TCP SERVER & SIMPAN SETTINGAN" : "⚡ HUBUNGKAN & SIMPAN SETTINGAN MOXA"}
                     </button>
 
-                    {config.transport === "MOXA_TCP" && (
+                    {(config.transport === "MOXA_TCP" || config.transport === "TCP") && (
                       <div className="p-3.5 bg-slate-950/90 border border-white/10 rounded-xl space-y-3 font-mono">
                         <div className="flex items-center justify-between">
-                          <span className="text-xs uppercase font-extrabold text-teal-400">📡 MOXA LIVE STATUS:</span>
+                          <span className="text-xs uppercase font-extrabold text-teal-400">
+                            {config.transport === "TCP" ? "📡 TCP SERVER STATUS:" : "📡 MOXA LIVE STATUS:"}
+                          </span>
                           {moxaStatus && moxaStatus.connected ? (
                             <span className="flex items-center gap-1.5 bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 text-[10px] px-2 py-0.5 rounded font-black tracking-wider animate-pulse">
                               <span className="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
@@ -6938,13 +6946,18 @@ header("Content-Type: application/json; charset=UTF-8");
 
                         <div className="text-xs space-y-1 bg-black/40 p-2.5 rounded border border-white/5 text-slate-300">
                           <div className="flex justify-between">
-                            <span className="text-slate-500">IP Gateway:</span>
-                            <span className="text-white font-bold">{moxaStatus?.moxa_ip || config.serialcom || "172.16.4.48"}</span>
+                            <span className="text-slate-500">{config.transport === "TCP" ? "Pengirim / Bind:" : "IP Gateway:"}</span>
+                            <span className="text-white font-bold">{moxaStatus?.moxa_ip || config.serialcom || (config.transport === "TCP" ? "0.0.0.0" : "172.16.4.48")}</span>
                           </div>
                           <div className="flex justify-between">
-                            <span className="text-slate-500">Port Gateway:</span>
+                            <span className="text-slate-500">{config.transport === "TCP" ? "Listen Port:" : "Port Gateway:"}</span>
                             <span className="text-white font-bold">{moxaStatus?.moxa_port || config.baudrate || "5001"}</span>
                           </div>
+                          {config.transport === "TCP" && (
+                            <div className="text-[10px] text-teal-300/90 bg-teal-500/10 border border-teal-500/20 rounded p-2 mt-1.5 font-sans leading-relaxed">
+                              Atur Data Logger ke mode <strong>TCP Client</strong> dan arahkan ke <strong>IP Server PC ini : {config.baudrate || "5001"}</strong>. Pastikan port TCP <strong>{config.baudrate || "5001"}</strong> dibuka di Windows Firewall.
+                            </div>
+                          )}
                           <div className="flex justify-between">
                             <span className="text-slate-500">Daemon state:</span>
                             <span className={`font-bold ${(moxaStatus && moxaStatus.connected) || isLiveActive ? "text-emerald-400" : "text-amber-400"}`}>
